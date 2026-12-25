@@ -106,7 +106,7 @@ EXPOSE 7777/udp 7778/udp 8080/tcp
 ENTRYPOINT ["/usr/local/bin/run-server.sh"]
 
 # Stage 4: Unprivileged Nginx .uz2 fast-download redirect with Alpine security updates
-FROM nginxinc/nginx-unprivileged:1.28-alpine@sha256:209331cfcaec00da781f5b8a38e0d1c0abd00cb2b51e6ad385a30abbbdb04e15 AS redirect
+FROM nginxinc/nginx-unprivileged:1.31-alpine@sha256:b5047b9b76845eac124358373c6852377c52e4b05834a47647e955dd91cb8f1e AS redirect
 
 USER root
 RUN apk update && apk upgrade --no-cache
