@@ -61,7 +61,11 @@ gcloud config set project YOUR_GCP_PROJECT_ID
 ```powershell
 Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
 ```
-Edit `terraform\terraform.tfvars` and set `project_id` to your GCP project ID (and optionally set `game_password` there so `apply`/`destroy` don't prompt every run, or leave it commented out to enter it interactively). The defaults are already configured for:
+Edit `terraform\terraform.tfvars` and set `project_id` to your GCP project ID (and optionally set a strong `game_password` passphrase there so `apply`/`destroy` don't prompt every run, or leave it commented out to enter it interactively).
+
+> **Security Note:** Never commit `terraform\terraform.tfvars` or `terraform\terraform.tfstate*` to Git (they are excluded by `.gitignore`). Terraform state stores generated passwords and Secret Manager payloads in plaintext.
+
+The defaults are already configured for:
 - `region = "us-east1"`, `zone = "us-east1-b"`
 - `enable_us_geo_restriction = true` (set directly in `terraform.tfvars` for easy toggling)
 - `start_map = "CTF-FaceClassic"`, `start_gametype = "XGame.xCTFGame"`, `extra_mutators = "XGame.MutQuadJump,UnrealGame.MutLowGrav"`
@@ -253,3 +257,26 @@ gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --comman
 - **On-demand (e.g., ~20 hours/month):** ~$1–3/month (mostly 30 GB `pd-balanced` boot disk + ~2 GB GCS storage; compute is `$0` when stopped)
 - **Always-on (`e2-small`):** ~$13–15/month
 - **Optional static IP (`use_static_ip = true`):** Adds a small hourly charge while the VM is stopped.
+
+> *Cost figures above are rough, non-binding estimates for illustration only. Actual Google Cloud charges vary by region, pricing changes, storage size, runtime hours, and network egress. Always configure [GCP Billing Budgets & Alerts](https://cloud.google.com/billing/docs/how-to/budgets) on your project.*
+
+---
+
+## License & Legal Disclaimers
+
+### Open-Source License & No Warranty
+This repository's original infrastructure-as-code, container configuration, and automation scripts are licensed under the **[MIT License](./LICENSE)**. The software is provided **"AS IS"**, without warranty of any kind, express or implied, and the authors/copyright holders assume **no liability** for any damages, security incidents, data loss, or cloud billing charges arising from its use.
+
+### No Game Assets Included (Bring Your Own License)
+This repository contains **zero** proprietary *Unreal Tournament 2004* binaries, maps, textures, audio files, or CD keys, and does not distribute or host copyrighted game content. To use this project, you must own a legitimate licensed copy of *Unreal Tournament 2004*, upload your own server assets to your private GCS bucket (`public_access_prevention = "enforced"`), and comply with all applicable game End User License Agreements (EULAs) and dedicated-server hosting terms.
+
+### Trademarks & Non-Affiliation
+*Unreal*, *Unreal Engine*, and *Unreal Tournament 2004* are trademarks or registered trademarks of **Epic Games, Inc.** in the United States and elsewhere. *Google Cloud*, *Compute Engine*, and *Cloud Storage* are trademarks of **Google LLC**. *Terraform* is a trademark of **HashiCorp, Inc.** *Docker* is a trademark of **Docker, Inc.**
+
+This is an independent, unofficial community automation project and is **not** affiliated with, endorsed by, sponsored by, or approved by Epic Games, Inc., OldUnreal, Unreal Archive, Google LLC, HashiCorp, Inc., Docker, Inc., Porkbun LLC, DuckDNS, or any third-party mod authors.
+
+### Third-Party Patches & Community Mods
+During Docker image builds or when running optional helper scripts (`.\scripts\install-recommended-mods.ps1`), your environment downloads third-party files directly from upstream sources—such as the [OldUnreal UT2004 Linux Patch](https://github.com/OldUnreal/UT2004Patches) and optional community mods (`3SPN`, `SmarterBots`, `UTComp`) hosted by [Unreal Archive](https://unrealarchive.org). Those third-party works are not covered by this repository's MIT License and remain subject to their respective authors' copyrights, licenses, and terms.
+
+### Cloud Billing & Operational Security Risk
+Deploying this project provisions billable resources in your own Google Cloud Platform account and exposes legacy 2004 game server protocols (`UDP 7777-7778` and HTTP `.uz2` fast-download `TCP 8081`) to the network ranges you configure. You are solely responsible for all cloud/DNS costs, access controls, password strength, and operational security. Review **[SECURITY.md](./SECURITY.md)** before deploying.

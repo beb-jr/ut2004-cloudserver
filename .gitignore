@@ -6,6 +6,8 @@ crash.log
 crash.*.log
 *.tfvars
 !*.tfvars.example
+*.tfvars.json
+!*.tfvars.json.example
 *.tfplan
 tfplan
 override.tf
@@ -15,17 +17,42 @@ override.tf.json
 .terraformrc
 terraform.rc
 
-# Local environment and secrets
+# Local environment, keys, and credentials
 .env
 *.env
+*.pem
+*.key
+*.p12
+*.pfx
+*credentials*.json
+*service-account*.json
+cdkey
+cdkey*
 
-# Temporary staging and packaged game archives (never commit game assets)
+# Temporary staging and packaged game archives (never commit proprietary game assets)
 staging/
 *.tar.gz
 *.tar.bz2
+*.zip
+*.7z
+*.rar
 *.uz2
 *.ut2
+*.u
 *.utx
 *.usx
 *.uax
 *.ukx
+*.ka
+*.ogg
+*.dem
+*.demo4
+*.exe
+*.dll
+*.so
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+*.bak
+*.swp
