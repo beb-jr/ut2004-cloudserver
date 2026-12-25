@@ -6,7 +6,7 @@ A private, security-hardened, on-demand **Unreal Tournament 2004** dedicated ser
 - **Modernized Server Engine:** Automatically pulls the latest native 64-bit Linux **OldUnreal UT2004 patch (v3374+)** during container build. Network-compatible with stock v3369 clients (Steam, GOG, or DVD + ECE Bonus Pack).
 - **Zero-Install Friends Experience:** Built-in `xVoting` MapVote lets players vote for the next map and game mode in-game. Any custom maps/mutators are auto-compressed to `.uz2` and served via an isolated HTTP redirect container.
 - **Private & Password-Protected:** Unlisted from public master servers (`DoUplink=False`) and protected by a required join password prompted interactively during `terraform apply`.
-- **Bots Auto-Fill:** `MinPlayers=10` (configurable) fills open slots with bots that dynamically adjust skill and keep teams balanced as friends join.
+- **Bots Auto-Fill:** `MinPlayers=10` (configurable) fills open slots with bots defaulting to mid-level difficulty (`bot_difficulty = 3`, Skilled) that dynamically adjust skill and keep teams balanced as friends join.
 - **Secure WebAdmin:** UT2004's legacy HTTP WebAdmin binds strictly to `127.0.0.1:8080` on the VM and is accessed only over a **GCP IAP SSH tunnel**.
 - **On-Demand Cost Savings:** Start the VM for game night and stop it when finished so compute billing pauses at `$0`.
 
@@ -63,7 +63,9 @@ Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
 ```
 Edit `terraform\terraform.tfvars` and set `project_id` to your GCP project ID (and optionally set `game_password` there so `apply`/`destroy` don't prompt every run, or leave it commented out to enter it interactively). The defaults are already configured for:
 - `region = "us-east1"`, `zone = "us-east1-b"`
-- `min_players = 10`, `max_players = 16`
+- `enable_us_geo_restriction = true` (set directly in `terraform.tfvars` for easy toggling)
+- `start_map = "CTF-FaceClassic"`, `start_gametype = "XGame.xCTFGame"`, `extra_mutators = "XGame.MutQuadJump,UnrealGame.MutLowGrav"`
+- `min_players = 10`, `max_players = 16`, `bot_difficulty = 3` (Skilled)
 - `use_static_ip = false` (ephemeral IP, `$0` while stopped)
 
 ### Consistent DNS Name Setup (Recommended)

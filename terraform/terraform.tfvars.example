@@ -9,6 +9,10 @@ zone   = "us-east1-b"
 # or leave commented out to be prompted interactively by Terraform):
 # game_password = "replace-with-your-join-password"
 
+# Restrict inbound game/query/redirect traffic to US IPv4 addresses (set to false to allow global access)
+enable_us_geo_restriction = true
+# geo_extra_allowed_cidrs = [] # Optional non-US CIDRs (e.g. ["203.0.113.10/32"]) for friends traveling abroad
+
 # Consistent DNS hostname (so friends never need a new IP each game night)
 # Option A (your own domain via Porkbun API v3 - free, keeps $0 idle IP cost):
 # dns_provider           = "porkbun"
@@ -39,13 +43,12 @@ zone   = "us-east1-b"
 # webadmin_password    = ""                # Leave empty to auto-generate strong random password
 # min_players          = 10                # Bots fill empty slots up to this count
 # max_players          = 16
+# bot_difficulty       = 3                 # 0=Novice, 1=Average, 2=Experienced, 3=Skilled, 4=Adept, 5=Masterful, 6=Inhuman, 7=Godlike
 # redirect_port        = 8081
-# allowed_client_cidrs      = ["0.0.0.0/0"]     # Optionally lock down to friends' public IPs (/32)
-# enable_us_geo_restriction = true              # Drop non-US IPv4 traffic via kernel ipset + iptables
-# geo_extra_allowed_cidrs   = []                # Extra non-US CIDRs (e.g. ["203.0.113.10/32"]) for travelers
-# oldunreal_patch_url       = ""                # Optional pinned release URL from OldUnreal/UT2004Patches
-# oldunreal_patch_sha256    = ""                # Required 64-hex SHA-256 checksum when oldunreal_patch_url is set
-# start_map            = "DM-Rankin"
-# start_gametype       = "XGame.xTeamGame"
+# allowed_client_cidrs   = ["0.0.0.0/0"]     # Optionally lock down to friends' public IPs (/32)
+# oldunreal_patch_url    = ""                # Optional pinned release URL from OldUnreal/UT2004Patches
+# oldunreal_patch_sha256 = ""                # Required 64-hex SHA-256 checksum when oldunreal_patch_url is set
+# start_map            = "CTF-FaceClassic"
+# start_gametype       = "XGame.xCTFGame"
 # auto_enable_mods     = true              # Auto-enable uploaded SmarterBots / UTComp mutators
-# extra_mutators       = ""                # e.g. "SmarterBots.MutSmartBots"
+# extra_mutators       = "XGame.MutQuadJump,UnrealGame.MutLowGrav"

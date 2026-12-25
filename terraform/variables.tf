@@ -103,6 +103,17 @@ variable "max_players" {
   default     = 16
 }
 
+variable "bot_difficulty" {
+  description = "Default bot skill level (0=Novice, 1=Average, 2=Experienced, 3=Skilled, 4=Adept, 5=Masterful, 6=Inhuman, 7=Godlike)."
+  type        = number
+  default     = 3
+
+  validation {
+    condition     = floor(var.bot_difficulty) == var.bot_difficulty && var.bot_difficulty >= 0 && var.bot_difficulty <= 7
+    error_message = "bot_difficulty must be an integer between 0 (Novice) and 7 (Godlike)."
+  }
+}
+
 variable "redirect_port" {
   description = "Public TCP port for the read-only .uz2 HTTP fast-download redirect server."
   type        = number
@@ -147,19 +158,19 @@ variable "oldunreal_patch_sha256" {
 variable "start_map" {
   description = "Initial map loaded when the server boots (players can switch via MapVote or WebAdmin)."
   type        = string
-  default     = "DM-Rankin"
+  default     = "CTF-FaceClassic"
 }
 
 variable "start_gametype" {
   description = "Initial game mode class loaded when the server boots."
   type        = string
-  default     = "XGame.xTeamGame"
+  default     = "XGame.xCTFGame"
 }
 
 variable "extra_mutators" {
-  description = "Optional comma-separated mutator classes to load at startup (e.g., SmarterBots.MutSmartBots)."
+  description = "Optional comma-separated mutator classes to load at startup (default: QuadJump and LowGrav; set to \"\" to disable)."
   type        = string
-  default     = ""
+  default     = "XGame.MutQuadJump,UnrealGame.MutLowGrav"
 }
 
 variable "auto_enable_mods" {

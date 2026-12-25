@@ -10,6 +10,7 @@ locals {
     "WEBADMIN_PASSWORD=${local.effective_admin_pass}",
     "MIN_PLAYERS=${var.min_players}",
     "MAX_PLAYERS=${var.max_players}",
+    "BOT_DIFFICULTY=${var.bot_difficulty}",
     "REDIRECT_PORT=${var.redirect_port}",
     "OLDUNREAL_PATCH_URL=${var.oldunreal_patch_url}",
     "OLDUNREAL_PATCH_SHA256=${var.oldunreal_patch_sha256}",

@@ -221,6 +221,9 @@ out_path = os.environ["RENDERED_OVERRIDES"]
 with open(tmpl_path, "r", encoding="utf-8") as f:
     content = f.read()
 
+bot_difficulty_raw = os.environ.get("BOT_DIFFICULTY", "").strip() or "3"
+bot_difficulty_ini = f"{float(bot_difficulty_raw):.6f}"
+
 replacements = {
     "__SERVER_NAME__": os.environ.get("SERVER_NAME", "UT2004 Friends Server"),
     "__GAME_PASSWORD__": os.environ.get("GAME_PASSWORD", ""),
@@ -229,6 +232,7 @@ replacements = {
     "__REDIRECT_URL__": os.environ.get("REDIRECT_URL", ""),
     "__MIN_PLAYERS__": os.environ.get("MIN_PLAYERS", "10"),
     "__MAX_PLAYERS__": os.environ.get("MAX_PLAYERS", "16"),
+    "__BOT_DIFFICULTY__": bot_difficulty_ini,
 }
 
 if not replacements["__GAME_PASSWORD__"]:
@@ -336,13 +340,14 @@ python3 /usr/local/bin/merge-ini.py \
 rm -f "${RENDERED_OVERRIDES}" "${PKG_LIST}"
 
 # 8. Write immutable launch descriptor and lock down filesystem permissions
-START_MAP="${START_MAP:-DM-Rankin}"
-START_GAMETYPE="${START_GAMETYPE:-XGame.xTeamGame}"
+START_MAP="${START_MAP:-CTF-FaceClassic}"
+START_GAMETYPE="${START_GAMETYPE:-XGame.xCTFGame}"
+BOT_DIFFICULTY="${BOT_DIFFICULTY:-3}"
 MUTATOR_QUERY=""
 if [ -n "${EFFECTIVE_MUTATORS}" ]; then
   MUTATOR_QUERY="?Mutator=${EFFECTIVE_MUTATORS}"
 fi
-SERVER_URL="${START_MAP}?Game=${START_GAMETYPE}?MinPlayers=${MIN_PLAYERS}?MaxPlayers=${MAX_PLAYERS}${MUTATOR_QUERY}"
+SERVER_URL="${START_MAP}?Game=${START_GAMETYPE}?MinPlayers=${MIN_PLAYERS}?MaxPlayers=${MAX_PLAYERS}?Difficulty=${BOT_DIFFICULTY}${MUTATOR_QUERY}"
 
 printf '%s\n%s\n' "${UCC_BIN}" "${SERVER_URL}" > "${RUNTIME_SYS_DIR}/.server-launch"
 if [ -f "${RUNTIME_SYS_DIR}/DefUser.ini" ] && [ ! -f "${RUNTIME_SYS_DIR}/User.ini" ]; then
