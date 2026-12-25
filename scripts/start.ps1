@@ -7,7 +7,10 @@ param(
     [string]$Zone = "",
 
     [Parameter(Mandatory = $false)]
-    [string]$InstanceName = ""
+    [string]$InstanceName = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$NoWait
 )
 
 Set-StrictMode -Version Latest
@@ -59,10 +62,20 @@ if ([string]::IsNullOrWhiteSpace($externalIp)) {
 
 $joinHost = if (-not [string]::IsNullOrWhiteSpace($dnsHostname)) { $dnsHostname } else { $externalIp }
 
-Write-Host ""
-Write-Host "==========================================================" -ForegroundColor Green
-Write-Host "UT2004 Server VM is RUNNING!" -ForegroundColor Green
-Write-Host "Allow ~30 seconds for Docker & UT2004 to finish booting."
+if ($NoWait) {
+    Write-Host ""
+    Write-Host "==========================================================" -ForegroundColor Green
+    Write-Host "UT2004 Server VM is RUNNING!" -ForegroundColor Green
+    Write-Host "Allow ~30 seconds for Docker & UT2004 to finish booting."
+}
+else {
+    Write-Host ""
+    Write-Host "Waiting for UT2004 server to finish booting (streaming live logs)..." -ForegroundColor Cyan
+    & (Join-Path $PSScriptRoot "restart-server.ps1") -ProjectId $ProjectId -Zone $Zone -InstanceName $InstanceName -WaitOnly -QuietSummary
+    Write-Host ""
+    Write-Host "==========================================================" -ForegroundColor Green
+    Write-Host "UT2004 Server is READY!" -ForegroundColor Green
+}
 Write-Host ""
 Write-Host "Share this in Discord:" -ForegroundColor Yellow
 Write-Host "  UT2004 is up! Press ~ (or F5) and run:"

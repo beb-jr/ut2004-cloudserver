@@ -52,19 +52,26 @@ try {
     foreach ($dir in $copyDirs) {
         $src = Join-Path $resolvedUtPath $dir
         if (Test-Path -LiteralPath $src -PathType Container) {
-            Write-Host "Staging $dir..." -ForegroundColor Cyan
+            Write-Host "Staging $dir..." -ForegroundColor Cyan -NoNewline
+            $swDir = [System.Diagnostics.Stopwatch]::StartNew()
             $dst = Join-Path $stageDir $dir
             Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+            $swDir.Stop()
+            $fileCount = @(Get-ChildItem -LiteralPath $dst -File -Recurse).Count
+            $elapsedSec = [Math]::Round($swDir.Elapsed.TotalSeconds, 1)
+            Write-Host " done ($fileCount files, ${elapsedSec}s)" -ForegroundColor Green
         }
     }
 
-    Write-Host "Staging System (excluding local binaries, logs, and personal client INIs)..." -ForegroundColor Cyan
+    Write-Host "Staging System (excluding local binaries, logs, and personal client INIs)..." -ForegroundColor Cyan -NoNewline
+    $swSys = [System.Diagnostics.Stopwatch]::StartNew()
     $sysSrc = Join-Path $resolvedUtPath "System"
     $sysDst = Join-Path $stageDir "System"
     New-Item -ItemType Directory -Path $sysDst -Force | Out-Null
 
     $hasDefaultIni = Test-Path -LiteralPath (Join-Path $sysSrc "Default.ini") -PathType Leaf
     $hasDefUserIni = Test-Path -LiteralPath (Join-Path $sysSrc "DefUser.ini") -PathType Leaf
+    $sysCopied = 0
 
     Get-ChildItem -LiteralPath $sysSrc -File | ForEach-Object {
         if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
@@ -90,15 +97,56 @@ try {
             }
         }
         Copy-Item -LiteralPath $_.FullName -Destination (Join-Path $sysDst $_.Name) -Force
+        $sysCopied++
     }
+    $swSys.Stop()
+    $sysElapsed = [Math]::Round($swSys.Elapsed.TotalSeconds, 1)
+    Write-Host " done ($sysCopied files, ${sysElapsed}s)" -ForegroundColor Green
 
     Write-Host "Creating compressed archive (this may take a few minutes)..." -ForegroundColor Cyan
-    & tar.exe -czf $archivePath -C $stageDir .
-    if ($LASTEXITCODE -ne 0) {
-        throw "tar.exe failed with exit code $LASTEXITCODE."
+    $tarPath = (Get-Command tar.exe).Source
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $tarPath
+    $psi.Arguments = "-czf `"$archivePath`" -C `"$stageDir`" ."
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardError = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.CreateNoWindow = $true
+
+    $proc = New-Object System.Diagnostics.Process
+    $proc.StartInfo = $psi
+    $swTar = [System.Diagnostics.Stopwatch]::StartNew()
+    $null = $proc.Start()
+    $stderrTask = $proc.StandardError.ReadToEndAsync()
+    $stdoutTask = $proc.StandardOutput.ReadToEndAsync()
+
+    $lastReportSec = -5
+    while (-not $proc.WaitForExit(2000)) {
+        $elapsedSec = [int]$swTar.Elapsed.TotalSeconds
+        if (($elapsedSec - $lastReportSec) -ge 5) {
+            $curMb = 0.0
+            if (Test-Path -LiteralPath $archivePath -PathType Leaf) {
+                $curMb = [Math]::Round(((Get-Item -LiteralPath $archivePath).Length / 1MB), 1)
+            }
+            $elapsedStr = $swTar.Elapsed.ToString("mm\:ss")
+            Write-Host "  ...compressing archive: $curMb MB written ($elapsedStr elapsed)" -ForegroundColor DarkGray
+            $lastReportSec = $elapsedSec
+        }
+    }
+    $proc.WaitForExit()
+    $swTar.Stop()
+    $tarStderr = $stderrTask.Result
+    $null = $stdoutTask.Result
+    if ($proc.ExitCode -ne 0) {
+        if (-not [string]::IsNullOrWhiteSpace($tarStderr)) {
+            Write-Host $tarStderr -ForegroundColor Red
+        }
+        throw "tar.exe failed with exit code $($proc.ExitCode)."
     }
 
     $sizeMb = [Math]::Round(((Get-Item -LiteralPath $archivePath).Length / 1MB), 1)
+    $tarElapsedStr = $swTar.Elapsed.ToString("mm\:ss")
+    Write-Host "Archive created: $sizeMb MB in $tarElapsedStr." -ForegroundColor Green
     $destUri = "gs://$BucketName/base/ut2004-base.tar.gz"
     Write-Host "Uploading $sizeMb MB to $destUri..." -ForegroundColor Cyan
     & gcloud storage cp $archivePath $destUri
@@ -109,9 +157,10 @@ try {
     Write-Host ""
     Write-Host "Upload complete: $destUri" -ForegroundColor Green
     Write-Host "Next steps:" -ForegroundColor Yellow
-    Write-Host "  - If the VM is stopped:  .\scripts\start.ps1"
-    Write-Host "  - If the VM is running:  restart the service over IAP SSH:"
-    Write-Host "      gcloud compute ssh <instance> --zone=<zone> --tunnel-through-iap --command=`"sudo systemctl restart ut2004-server`""
+    Write-Host "  - Start or restart the server with live progress:"
+    Write-Host "      .\scripts\restart-server.ps1"
+    Write-Host "  - Or run the full guided first-run walkthrough:"
+    Write-Host "      .\scripts\setup.ps1"
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

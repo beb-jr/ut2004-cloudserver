@@ -57,6 +57,15 @@ gcloud config set project YOUR_GCP_PROJECT_ID
 
 ## One-Time Setup
 
+### Guided Setup (Recommended)
+Walk through prerequisites, `terraform apply`, base asset upload, recommended/custom mods, and the first live-logged server start in one interactive script:
+```powershell
+.\scripts\setup.ps1
+```
+*(Or pass `-Ut2004Path "C:\Path\To\UT2004"` upfront. Supports `-SkipTerraform`, `-SkipAssetUpload`, `-SkipRecommendedMods`, and `-SkipStart` if you want to skip steps.)*
+
+### Manual Step-by-Step Setup
+
 ### 1. Configure Terraform Variables
 ```powershell
 Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
@@ -123,11 +132,11 @@ Point the upload script at your local UT2004 installation folder (it skips clien
 Your game assets stay strictly in your private GCS bucket (`public_access_prevention = "enforced"`) and are never committed to Git.
 
 ### 4. Start the Server for the First Time
-Wait ~2 minutes after `terraform apply` for the initial startup script (Docker installation & first image build) to finish, or trigger/restart the service over IAP SSH:
+Trigger/restart the service over IAP SSH with live progress logs:
 ```powershell
-gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command="sudo systemctl restart ut2004-server"
+.\scripts\restart-server.ps1
 ```
-*(The first run downloads the OldUnreal Linux patch and builds the Docker image, which takes ~2–3 minutes. Subsequent game-night startups reuse the cached image and come up in ~30 seconds.)*
+*(If the VM's initial startup script is still installing Docker, `restart-server.ps1` waits for it and streams its logs automatically. The first run downloads the OldUnreal Linux patch and builds the Docker image, which takes ~3–7 minutes. Subsequent game-night startups reuse the cached image and come up in ~30 seconds.)*
 
 ---
 
@@ -137,11 +146,12 @@ gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --comman
 ```powershell
 .\scripts\start.ps1
 ```
+`start.ps1` boots the VM, streams live startup logs until UT2004 is confirmed running, and prints the live external IP and a ready-to-paste Discord message. Pass `-NoWait` to return immediately once the VM is running.
+
 Raw `gcloud` equivalent:
 ```powershell
 gcloud compute instances start ut2004-server --zone=us-east1-b --project=YOUR_GCP_PROJECT_ID
 ```
-`start.ps1` prints the live external IP and a ready-to-paste Discord message.
 
 ### Stop the Server (When Done Playing)
 ```powershell
@@ -232,10 +242,10 @@ To add any *other* mutator at server startup, set `extra_mutators` in `terraform
 ---
 
 ## Changing Config or Passwords Later
-`ut2004-server.service` pulls the latest `server.env` and `dns.env` versions from GCP Secret Manager on every start/boot. After editing `terraform\terraform.tfvars`, update Secret Manager via `terraform apply` and restart the service (or simply stop/start the VM):
+`ut2004-server.service` pulls the latest `server.env` and `dns.env` versions from GCP Secret Manager on every start/boot. After editing `terraform\terraform.tfvars`, update Secret Manager via `terraform apply` and restart the service with live progress logs (or simply stop/start the VM):
 ```powershell
 terraform -chdir=terraform apply
-gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command="sudo systemctl restart ut2004-server"
+.\scripts\restart-server.ps1
 ```
 
 ---

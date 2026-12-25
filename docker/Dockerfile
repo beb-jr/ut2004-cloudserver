@@ -47,9 +47,10 @@ RUN set -eu; \
       exit 1; \
     fi; \
     echo "Downloading OldUnreal patch: ${PATCH_URL}"; \
-    curl -fL --retry 3 --retry-delay 5 -o /tmp/oldunreal-patch.tar.bz2 "${PATCH_URL}"; \
+    curl -fsSL --retry 3 --retry-delay 5 -o /tmp/oldunreal-patch.tar.bz2 "${PATCH_URL}"; \
     echo "Verifying OldUnreal patch SHA-256 (${EXPECTED_SHA256})..."; \
     printf '%s  /tmp/oldunreal-patch.tar.bz2\n' "${EXPECTED_SHA256}" | sha256sum -c -; \
+    echo "Extracting OldUnreal patch..."; \
     tar --no-same-owner --no-same-permissions -xjf /tmp/oldunreal-patch.tar.bz2 -C /opt/oldunreal-patch; \
     chmod -R u+rwX,go+rX,go-w /opt/oldunreal-patch; \
     rm -f /tmp/oldunreal-patch.tar.bz2

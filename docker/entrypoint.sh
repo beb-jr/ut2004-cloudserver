@@ -55,6 +55,7 @@ echo "Preparing clean ephemeral runtime System directory..."
 find "${RUNTIME_SYS_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 cp -af "${UT_DIR}/System/." "${RUNTIME_SYS_DIR}/"
 
+echo "Locking ownership and permissions on game and runtime System directories..."
 chown -R 0:0 "${UT_DIR}" "${RUNTIME_SYS_DIR}"
 chmod -R u+rwX,go+rX,go-w "${UT_DIR}" "${RUNTIME_SYS_DIR}"
 chown 0:1000 "${RUNTIME_SYS_DIR}"
@@ -356,6 +357,7 @@ if [ -f "${RUNTIME_SYS_DIR}/DefUser.ini" ] && [ ! -f "${RUNTIME_SYS_DIR}/User.in
   cp -pf "${RUNTIME_SYS_DIR}/DefUser.ini" "${RUNTIME_SYS_DIR}/User.ini"
 fi
 
+echo "Finalizing permissions on game, redirect, runtime System, and log directories..."
 chown -R 0:0 "${UT_DIR}" "${REDIRECT_ROOT}" "${RUNTIME_SYS_DIR}"
 chmod -R u+rwX,go+rX,go-w "${UT_DIR}" "${REDIRECT_ROOT}" "${RUNTIME_SYS_DIR}"
 chmod 0444 "${RUNTIME_SYS_DIR}/.server-launch"

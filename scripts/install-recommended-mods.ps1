@@ -1,7 +1,10 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $false)]
-    [string]$BucketName = ""
+    [string]$BucketName = "",
+
+    [Parameter(Mandatory = $false)]
+    [switch]$SkipNextSteps
 )
 
 Set-StrictMode -Version Latest
@@ -133,8 +136,10 @@ try {
 
     Write-Host ""
     Write-Host "All recommended mods verified and uploaded to $destPrefix!" -ForegroundColor Green
-    Write-Host "Restart the server service to sync, compress .uz2 redirect files, and activate:" -ForegroundColor Yellow
-    Write-Host "  gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command=`"sudo systemctl restart ut2004-server`""
+    if (-not $SkipNextSteps) {
+        Write-Host "Restart the server service with live progress to sync, compress .uz2 redirect files, and activate:" -ForegroundColor Yellow
+        Write-Host "  .\scripts\restart-server.ps1"
+    }
 }
 finally {
     if (Test-Path -LiteralPath $tempRoot) {

@@ -82,4 +82,5 @@ Write-Host "On next server start (or restart), UT2004 will:" -ForegroundColor Ye
 Write-Host "  1. Sync these files into the container"
 Write-Host "  2. Auto-compress them to .uz2 for fast HTTP client auto-downloads"
 Write-Host "  3. Add any uploaded .u packages to ServerPackages automatically"
+Write-Host "Apply immediately with live progress: .\scripts\restart-server.ps1"
 Write-Host "Note: To enable a mutator at startup, set extra_mutators in terraform/terraform.tfvars."

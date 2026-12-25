@@ -3,6 +3,7 @@ set -euo pipefail
 
 # 1. One-time OS security packages and Docker CE installation (fast no-op on subsequent boots)
 if ! command -v docker >/dev/null 2>&1; then
+  echo "[vm-init] First boot: installing OS security packages and Docker CE..."
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends \
@@ -26,10 +27,14 @@ if ! command -v docker >/dev/null 2>&1; then
     containerd.io \
     docker-compose-plugin
   systemctl enable --now docker
+  echo "[vm-init] Docker CE installation complete."
+else
+  echo "[vm-init] Docker CE already installed; skipping package installation."
 fi
 
 # Ensure ipset is present even on already-provisioned VMs
 if ! command -v ipset >/dev/null 2>&1; then
+  echo "[vm-init] Installing missing ipset package..."
   export DEBIAN_FRONTEND=noninteractive
   apt-get update
   apt-get install -y --no-install-recommends ipset
@@ -61,6 +66,7 @@ chmod 0644 /etc/sysctl.d/99-ut2004-hardening.conf
 sysctl --system >/dev/null 2>&1 || true
 
 # 2. Write / refresh Docker stack, config template, and Secret Manager pointer file on every boot
+echo "[vm-init] Writing Docker stack, config template, and host scripts..."
 mkdir -p /opt/ut2004/docker /opt/ut2004/config /var/lib/ut2004
 
 base64 -d <<'B64EOF' > /opt/ut2004/docker/Dockerfile
@@ -387,11 +393,12 @@ fetch_secret_to_file() {
   )
 }
 
-echo "Fetching host configuration secrets from GCP Secret Manager..."
+echo "[1/8] Fetching host configuration secrets from GCP Secret Manager..."
 fetch_secret_to_file "$${SERVER_ENV_SECRET_ID}" "$${SERVER_ENV}"
 fetch_secret_to_file "$${DNS_ENV_SECRET_ID}" "$${DNS_ENV}"
 
 # 2. Refresh US GeoIP cache and enforce host/container firewall rules
+echo "[2/8] Applying host/container firewall rules and refreshing US GeoIP cache..."
 /opt/ut2004/apply-firewall.sh --refresh
 
 ASSETS_BUCKET="$(eval_key "$${SERVER_ENV}" ASSETS_BUCKET)"
@@ -412,6 +419,7 @@ if [ -f "$${DNS_ENV}" ]; then
 fi
 
 # 3. Fetch live external IP from GCP metadata (supports ephemeral IPs on restart)
+echo "[3/8] Detecting external IP and updating Dynamic DNS..."
 EXTERNAL_IP="$(curl -fsSL --retry 5 --retry-delay 2 -H 'Metadata-Flavor: Google' \
   'http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip')"
 PUBLIC_HOST="$${EXTERNAL_IP}"
@@ -541,6 +549,7 @@ chmod 0750 "$${LOGS_DIR}"
 
 # 4. Pull and extract base UT2004 server assets from private GCS bucket
 BASE_OBJECT="gs://$${ASSETS_BUCKET}/base/ut2004-base.tar.gz"
+echo "[4/8] Checking base UT2004 assets in $${BASE_OBJECT}..."
 REMOTE_GEN="$(gcloud storage objects describe "$${BASE_OBJECT}" --format='value(generation)' 2>/dev/null || true)"
 if [ -z "$${REMOTE_GEN}" ]; then
   echo "================================================================="
@@ -557,23 +566,30 @@ if [ "$${REMOTE_GEN}" != "$${LOCAL_GEN}" ] || [ ! -d "$${GAME_DIR}/Maps" ]; then
   TMP_TAR="/tmp/ut2004-base.tar.gz"
   rm -f "$${TMP_TAR}"
   gcloud storage cp "$${BASE_OBJECT}" "$${TMP_TAR}"
-  echo "Extracting base UT2004 assets into $${GAME_DIR}..."
-  tar --no-same-owner --no-same-permissions -xzf "$${TMP_TAR}" -C "$${GAME_DIR}"
+  DOWNLOADED_SIZE="$(du -h "$${TMP_TAR}" | awk '{print $1}')"
+  echo "Downloaded $${DOWNLOADED_SIZE}. Extracting base UT2004 assets into $${GAME_DIR}..."
+  tar --no-same-owner --no-same-permissions \
+    --checkpoint=5000 \
+    --checkpoint-action=echo='  ...extracting base assets (%u tar records read)' \
+    -xzf "$${TMP_TAR}" -C "$${GAME_DIR}"
   rm -f "$${TMP_TAR}"
+  echo "Setting ownership and permissions on extracted game assets..."
   chown -R 0:0 "$${GAME_DIR}"
   chmod -R u+rwX,go+rX,go-w "$${GAME_DIR}"
   printf '%s' "$${REMOTE_GEN}" > "$${STAMP_FILE}"
+  echo "Base UT2004 assets extracted successfully."
 else
   echo "Base UT2004 assets already up to date (generation $${LOCAL_GEN})."
 fi
 
 # 5. Sync optional custom mods from GCS mods/ prefix
+echo "[5/8] Syncing optional custom mods from gs://$${ASSETS_BUCKET}/mods/..."
 if gcloud storage ls "gs://$${ASSETS_BUCKET}/mods/" >/dev/null 2>&1; then
-  echo "Syncing custom mods from gs://$${ASSETS_BUCKET}/mods/..."
   gcloud storage rsync --recursive --delete-unmatched-destination-objects \
     "gs://$${ASSETS_BUCKET}/mods/" "$${MODS_DIR}/"
   chown -R 0:0 "$${MODS_DIR}"
   chmod -R u+rwX,go+rX,go-w "$${MODS_DIR}"
+  echo "Custom mods sync complete."
 else
   echo "No mods/ prefix found in gs://$${ASSETS_BUCKET}; skipping mod sync."
 fi
@@ -584,10 +600,23 @@ grep -Ev '^(REDIRECT_TOKEN|REDIRECT_URL)=' "$${SERVER_ENV}" > "$${RUNTIME_ENV}"
 printf '\nREDIRECT_TOKEN=%s\nREDIRECT_URL=%s\n' "$${REDIRECT_TOKEN}" "$${REDIRECT_URL}" >> "$${RUNTIME_ENV}"
 chmod 0600 "$${RUNTIME_ENV}"
 
-# 7. Build (cached after first boot) and start containers cleanly
-echo "Starting UT2004 Docker Compose stack..."
+# 7. Build (cached after first boot), run ut2004-init attached for live logs, then start runtime containers
+export COMPOSE_ANSI=never
+export BUILDKIT_PROGRESS=plain
+echo "[6/8] Building UT2004 Docker images (cached after first boot; first build takes ~2-3 min)..."
 docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" down --remove-orphans || true
-docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d --build
+docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build
+if ! docker image inspect nginxinc/nginx-unprivileged:1.27-alpine >/dev/null 2>&1; then
+  echo "Pulling nginx redirect image..."
+  docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" pull redirect
+fi
+
+echo "[7/8] Running ut2004-init (OldUnreal patch overlay, mod .uz2 compression, UT2004.ini merge)..."
+docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up \
+  --no-deps --no-build --abort-on-container-exit --exit-code-from ut2004-init ut2004-init
+
+echo "[8/8] Starting ut2004-server and ut2004-redirect containers..."
+docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d --no-deps --no-build ut2004 redirect
 echo "UT2004 server stack is up."
 BOOTSTRAP_EOF
 chmod 0700 /opt/ut2004/bootstrap-ut2004.sh
@@ -695,7 +724,10 @@ WantedBy=ut2004-server.service
 GUARDIAN_UNIT_EOF
 chmod 0644 /etc/systemd/system/ut2004-guardian.service
 
+echo "[vm-init] Reloading systemd units and applying pre-Docker firewall..."
 systemctl daemon-reload
 systemctl enable ut2004-firewall.service
 systemctl start ut2004-firewall.service
+echo "[vm-init] Starting ut2004-server.service..."
 systemctl restart ut2004-server.service
+echo "[vm-init] Startup script complete."
