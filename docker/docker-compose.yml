@@ -1,0 +1,139 @@
+networks:
+  # Dedicated subnet so host iptables DOCKER-USER can block all NEW outbound
+  # egress and DNS from runtime containers without affecting docker build traffic.
+  # enable_icc=false prevents lateral traffic between ut2004-server and ut2004-redirect.
+  ut2004-net:
+    driver: bridge
+    driver_opts:
+      com.docker.network.bridge.enable_icc: "false"
+    ipam:
+      config:
+        - subnet: 172.28.0.0/24
+
+services:
+  # One-shot preparation container: applies OldUnreal patch, compresses .uz2 redirect files,
+  # merges UT2004.ini from pristine Default.ini, locks permissions, and exits before gameplay starts.
+  ut2004-init:
+    build:
+      context: .
+      target: init
+      args:
+        OLDUNREAL_PATCH_URL: "${OLDUNREAL_PATCH_URL:-}"
+        OLDUNREAL_PATCH_SHA256: "${OLDUNREAL_PATCH_SHA256:-}"
+    container_name: ut2004-init
+    user: "0:0"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - FSETID
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+    dns:
+      - 127.0.0.1
+    mem_limit: 1024m
+    pids_limit: 128
+    cpus: 1.5
+    networks:
+      - ut2004-net
+    env_file:
+      - /opt/ut2004/runtime.env
+    volumes:
+      - /var/lib/ut2004/game:/ut2004:rw
+      - /var/lib/ut2004/runtime-system:/ut2004-runtime-system:rw
+      - /var/lib/ut2004/logs:/ut2004-logs:rw
+      - /var/lib/ut2004/mods:/ut2004-mods:ro
+      - /var/lib/ut2004/redirect:/redirect:rw
+      - /opt/ut2004/config:/config:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    restart: "no"
+
+  # Long-running game server: minimal runtime image (no python3/curl), read-only game assets,
+  # sticky-locked System binaries/packages, and ZERO mount access to /redirect.
+  ut2004:
+    build:
+      context: .
+      target: runtime
+      args:
+        OLDUNREAL_PATCH_URL: "${OLDUNREAL_PATCH_URL:-}"
+        OLDUNREAL_PATCH_SHA256: "${OLDUNREAL_PATCH_SHA256:-}"
+    container_name: ut2004-server
+    depends_on:
+      ut2004-init:
+        condition: service_completed_successfully
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=64m
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    dns:
+      - 127.0.0.1
+    mem_limit: 1024m
+    pids_limit: 128
+    cpus: 1.5
+    networks:
+      - ut2004-net
+    ports:
+      - "0.0.0.0:7777:7777/udp"
+      - "0.0.0.0:7778:7778/udp"
+      # Bind WebAdmin to IPv4 loopback ONLY; access via GCP IAP SSH tunnel.
+      - "127.0.0.1:8080:8080/tcp"
+    volumes:
+      - /var/lib/ut2004/game:/ut2004:ro
+      - /var/lib/ut2004/runtime-system:/ut2004/System:rw
+      - /var/lib/ut2004/logs:/ut2004/Logs:rw
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    # Restarts are orchestrated by ut2004-guardian.service so ut2004-init always
+    # wipes runtime-system and rebuilds UT2004.ini before ucc-bin starts again.
+    restart: "no"
+
+  redirect:
+    image: nginxinc/nginx-unprivileged:1.27-alpine
+    container_name: ut2004-redirect
+    depends_on:
+      ut2004-init:
+        condition: service_completed_successfully
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    dns:
+      - 127.0.0.1
+    mem_limit: 64m
+    pids_limit: 32
+    cpus: 0.5
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+      - /var/cache/nginx:rw,noexec,nosuid,nodev,size=16m
+    networks:
+      - ut2004-net
+    ports:
+      - "0.0.0.0:${REDIRECT_PORT:-8081}:8081/tcp"
+    volumes:
+      - /var/lib/ut2004/redirect:/usr/share/nginx/html:ro
+      - /opt/ut2004/docker/nginx-redirect.conf:/etc/nginx/conf.d/default.conf:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "5m"
+        max-file: "2"
+    restart: "no"

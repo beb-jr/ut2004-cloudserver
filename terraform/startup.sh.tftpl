@@ -1,0 +1,696 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# 1. One-time OS security packages and Docker CE installation (fast no-op on subsequent boots)
+if ! command -v docker >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    gnupg \
+    ipset \
+    iptables \
+    python3 \
+    unattended-upgrades
+  dpkg-reconfigure -f noninteractive unattended-upgrades || true
+
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+  chmod a+r /etc/apt/keyrings/docker.gpg
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list
+  apt-get update
+  apt-get install -y --no-install-recommends \
+    docker-ce \
+    docker-ce-cli \
+    containerd.io \
+    docker-compose-plugin
+  systemctl enable --now docker
+fi
+
+# Ensure ipset is present even on already-provisioned VMs
+if ! command -v ipset >/dev/null 2>&1; then
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y --no-install-recommends ipset
+fi
+
+# 1b. Kernel network sysctl hardening (SYN flood cookies, strict reverse-path filtering, no ICMP redirects/source-routing)
+cat <<'SYSCTL_EOF' > /etc/sysctl.d/99-ut2004-hardening.conf
+net.ipv4.tcp_syncookies = 1
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv4.conf.all.secure_redirects = 0
+net.ipv4.conf.default.secure_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.default.rp_filter = 1
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+SYSCTL_EOF
+chmod 0644 /etc/sysctl.d/99-ut2004-hardening.conf
+sysctl --system >/dev/null 2>&1 || true
+
+# 2. Write / refresh Docker stack, config template, and Secret Manager pointer file on every boot
+mkdir -p /opt/ut2004/docker /opt/ut2004/config /var/lib/ut2004
+
+base64 -d <<'B64EOF' > /opt/ut2004/docker/Dockerfile
+${dockerfile_b64}
+B64EOF
+chmod 0644 /opt/ut2004/docker/Dockerfile
+
+base64 -d <<'B64EOF' > /opt/ut2004/docker/docker-compose.yml
+${docker_compose_b64}
+B64EOF
+chmod 0644 /opt/ut2004/docker/docker-compose.yml
+
+base64 -d <<'B64EOF' > /opt/ut2004/docker/entrypoint.sh
+${entrypoint_b64}
+B64EOF
+chmod 0755 /opt/ut2004/docker/entrypoint.sh
+
+base64 -d <<'B64EOF' > /opt/ut2004/docker/run-server.sh
+${run_server_b64}
+B64EOF
+chmod 0755 /opt/ut2004/docker/run-server.sh
+
+base64 -d <<'B64EOF' > /opt/ut2004/docker/merge-ini.py
+${merge_ini_b64}
+B64EOF
+chmod 0755 /opt/ut2004/docker/merge-ini.py
+
+base64 -d <<'B64EOF' > /opt/ut2004/docker/nginx-redirect.conf
+${nginx_redirect_b64}
+B64EOF
+chmod 0644 /opt/ut2004/docker/nginx-redirect.conf
+
+base64 -d <<'B64EOF' > /opt/ut2004/config/ut2004-overrides.ini.tmpl
+${overrides_tmpl_b64}
+B64EOF
+chmod 0644 /opt/ut2004/config/ut2004-overrides.ini.tmpl
+
+(
+  umask 077
+  cat <<'SECRETS_CONF_EOF' > /opt/ut2004/secrets.conf
+PROJECT_ID=${project_id}
+SERVER_ENV_SECRET_ID=${server_env_secret_id}
+DNS_ENV_SECRET_ID=${dns_env_secret_id}
+SECRETS_CONF_EOF
+)
+chmod 0600 /opt/ut2004/secrets.conf
+
+# 3. Write dedicated firewall hardening script (runs pre-Docker on boot via ut2004-firewall.service
+#    and refreshes GeoIP cache during bootstrap-ut2004.sh once network + Secret Manager are online)
+cat <<'FIREWALL_EOF' > /opt/ut2004/apply-firewall.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+MODE="$${1:---offline}"
+SERVER_ENV="/opt/ut2004/server.env"
+DATA_DIR="/var/lib/ut2004"
+GEO_CACHE="$${DATA_DIR}/us-aggregated.zone"
+
+eval_key() {
+  python3 - "$1" "$2" <<'PYEOF'
+import os, sys
+path, target = sys.argv[1], sys.argv[2]
+if not os.path.isfile(path):
+    sys.exit(0)
+with open(path, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\r\n")
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k == target:
+            print(v)
+            break
+PYEOF
+}
+
+ENABLE_US_GEO="true"
+GEO_EXTRA_ALLOWED_CIDRS=""
+if [ -f "$${SERVER_ENV}" ]; then
+  VAL_GEO="$(eval_key "$${SERVER_ENV}" ENABLE_US_GEO)"
+  if [ -n "$${VAL_GEO}" ]; then
+    ENABLE_US_GEO="$${VAL_GEO}"
+  fi
+  GEO_EXTRA_ALLOWED_CIDRS="$(eval_key "$${SERVER_ENV}" GEO_EXTRA_ALLOWED_CIDRS)"
+fi
+
+# Detect external network interface reliably even before DHCP sets the default route
+EXT_IF="$(ip route show default 2>/dev/null | awk '/default/ {print $5; exit}' || true)"
+if [ -z "$${EXT_IF}" ]; then
+  EXT_IF="$(ip -o link show 2>/dev/null | awk -F': ' '{print $2}' | cut -d'@' -f1 | grep -Ev '^(lo|docker.*|br-.*|veth.*)$' | head -n1 || true)"
+fi
+if [ -z "$${EXT_IF}" ]; then
+  EXT_IF="ens4"
+fi
+
+mkdir -p "$${DATA_DIR}"
+
+if [ "$${ENABLE_US_GEO}" = "true" ]; then
+  if [ "$${MODE}" = "--refresh" ]; then
+    NEED_REFRESH=0
+    if [ ! -s "$${GEO_CACHE}" ]; then
+      NEED_REFRESH=1
+    elif find "$${GEO_CACHE}" -mtime +7 -print -quit 2>/dev/null | grep -q .; then
+      NEED_REFRESH=1
+    fi
+
+    if [ "$${NEED_REFRESH}" -eq 1 ]; then
+      TMP_RAW="/tmp/us-aggregated.raw.$$"
+      TMP_VALID="/tmp/us-aggregated.valid.$$"
+      rm -f "$${TMP_RAW}" "$${TMP_VALID}"
+      echo "Downloading US IPv4 GeoIP CIDR list..."
+      if ! curl -fsSL --retry 2 --max-time 20 'https://www.ipdeny.com/ipblocks/data/aggregated/us-aggregated.zone' -o "$${TMP_RAW}"; then
+        echo "Primary GeoIP feed failed; trying ipverse GitHub fallback..."
+        curl -fsSL --retry 2 --max-time 20 'https://raw.githubusercontent.com/ipverse/rir-ip/master/country/us/ipv4-aggregated.txt' -o "$${TMP_RAW}" || true
+      fi
+
+      if [ -s "$${TMP_RAW}" ]; then
+        CIDR_COUNT="$(python3 - "$${TMP_RAW}" "$${TMP_VALID}" <<'PYEOF'
+import ipaddress
+import sys
+
+in_path, out_path = sys.argv[1], sys.argv[2]
+valid = []
+with open(in_path, "r", encoding="utf-8", errors="replace") as f:
+    for raw in f:
+        s = raw.strip()
+        if not s or s.startswith("#"):
+            continue
+        try:
+            net = ipaddress.IPv4Network(s, strict=False)
+        except ValueError:
+            continue
+        # Reject superblock/default-route poisoning (no US RIR allocation is wider than /8)
+        if 8 <= net.prefixlen <= 32 and not (
+            net.is_multicast or net.is_unspecified or net.is_loopback
+        ):
+            valid.append(str(net))
+
+if len(valid) >= 5000:
+    with open(out_path, "w", encoding="utf-8", newline="\n") as out:
+        out.write("\n".join(valid) + "\n")
+print(len(valid))
+PYEOF
+)"
+        if [ -s "$${TMP_VALID}" ]; then
+          mv -f "$${TMP_VALID}" "$${GEO_CACHE}"
+          chmod 0644 "$${GEO_CACHE}"
+          echo "Updated US GeoIP cache with $${CIDR_COUNT} validated IPv4 CIDRs."
+        else
+          echo "WARNING: Downloaded GeoIP feed had only $${CIDR_COUNT} valid CIDRs; keeping existing cache." >&2
+        fi
+      fi
+      rm -f "$${TMP_RAW}" "$${TMP_VALID}"
+    fi
+  fi
+
+  if [ -s "$${GEO_CACHE}" ] && command -v ipset >/dev/null 2>&1; then
+    ipset create us_ipv4_tmp hash:net family inet maxelem 65536 -exist
+    ipset flush us_ipv4_tmp
+    if python3 - "$${GEO_CACHE}" "$${GEO_EXTRA_ALLOWED_CIDRS}" <<'PYEOF' | ipset restore
+import ipaddress
+import sys
+
+cache_path, extra_csv = sys.argv[1], sys.argv[2]
+seen = set()
+
+def emit(token):
+    s = token.strip()
+    if not s or s.startswith("#"):
+        return
+    try:
+        net = ipaddress.IPv4Network(s, strict=False)
+    except ValueError:
+        return
+    if 8 <= net.prefixlen <= 32 and not (
+        net.is_multicast or net.is_unspecified or net.is_loopback
+    ):
+        cidr = str(net)
+        if cidr not in seen:
+            seen.add(cidr)
+            print(f"add us_ipv4_tmp {cidr} -exist")
+
+with open(cache_path, "r", encoding="utf-8", errors="replace") as f:
+    for line in f:
+        emit(line)
+
+if extra_csv:
+    for item in extra_csv.split(","):
+        emit(item)
+PYEOF
+    then
+      ipset create us_ipv4 hash:net family inet maxelem 65536 -exist
+      ipset swap us_ipv4_tmp us_ipv4
+      ipset destroy us_ipv4_tmp
+      US_ENTRIES="$(ipset list us_ipv4 -terse | awk '/Number of entries:/ {print $4}')"
+      echo "Loaded US GeoIP ipset (us_ipv4): $${US_ENTRIES} entries."
+    else
+      ipset destroy us_ipv4_tmp 2>/dev/null || true
+      echo "WARNING: Failed to restore us_ipv4 ipset; existing ipset or fail-closed rule will apply." >&2
+    fi
+  fi
+fi
+
+# Block runtime containers (172.28.0.0/24) from initiating NEW connections to host-bound services
+# (such as sshd), while allowing ESTABLISHED,RELATED replies for loopback WebAdmin (127.0.0.1:8080).
+if ! iptables -C INPUT -s 172.28.0.0/24 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
+  iptables -I INPUT 1 -s 172.28.0.0/24 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+fi
+
+# Ensure DOCKER-USER exists and is jumped to from FORWARD even before docker.service starts
+iptables -N DOCKER-USER 2>/dev/null || true
+if ! iptables -C FORWARD -j DOCKER-USER 2>/dev/null; then
+  iptables -I FORWARD 1 -j DOCKER-USER
+fi
+
+iptables -F DOCKER-USER
+# 1. US-only GeoIP allowlist on all external traffic destined to runtime containers (172.28.0.0/24).
+#    Evaluated FIRST (before hashlimit and conntrack) so non-US floods never allocate hashlimit state,
+#    without blocking docker build (172.17.0.0/16) replies from global package/GitHub CDNs.
+if [ "$${ENABLE_US_GEO}" = "true" ]; then
+  if ipset list us_ipv4 >/dev/null 2>&1; then
+    iptables -A DOCKER-USER -i "$${EXT_IF}" -d 172.28.0.0/24 -m set ! --match-set us_ipv4 src -j DROP
+  else
+    echo "WARNING: ENABLE_US_GEO=true and us_ipv4 ipset not yet loaded; failing closed on external runtime ingress." >&2
+    iptables -A DOCKER-USER -i "$${EXT_IF}" -d 172.28.0.0/24 -j DROP
+  fi
+fi
+# 2. Rate-limit UT2004 query port (7778/udp) BEFORE ESTABLISHED check so single-tuple
+#    spoofed UDP reflection/amplification floods cannot bypass the limit after 1 reply.
+iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7778 \
+  -m hashlimit --hashlimit-name ut2004_query --hashlimit-mode srcip \
+  --hashlimit-htable-max 32768 --hashlimit-htable-expire 10000 \
+  --hashlimit-above 10/sec --hashlimit-burst 20 -j DROP
+# 3. Allow replies to established/related sessions (zero rate limit on active gameplay).
+iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
+# 4. Block ALL non-ESTABLISHED outbound/lateral/metadata packets originating from runtime containers.
+iptables -A DOCKER-USER -s 172.28.0.0/24 -j DROP
+# 5. For non-runtime containers (docker build on 172.17.0.0/16): allow GCE DNS (53), drop all HTTP metadata tokens.
+iptables -A DOCKER-USER ! -s 172.28.0.0/24 -d 169.254.169.254/32 -p udp --dport 53 -j ACCEPT
+iptables -A DOCKER-USER ! -s 172.28.0.0/24 -d 169.254.169.254/32 -p tcp --dport 53 -j ACCEPT
+iptables -A DOCKER-USER -d 169.254.169.254/32 -j DROP
+# 6. Rate-limit NEW UDP connection handshakes to game port (7777/udp) against connection floods.
+iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7777 \
+  -m hashlimit --hashlimit-name ut2004_game_new --hashlimit-mode srcip \
+  --hashlimit-htable-max 32768 --hashlimit-htable-expire 10000 \
+  --hashlimit-above 5/sec --hashlimit-burst 15 -j DROP
+iptables -A DOCKER-USER -j RETURN
+
+# Block all IPv6 container forwarding so IPv4 DOCKER-USER controls cannot be bypassed over IPv6
+if command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -N DOCKER-USER 2>/dev/null || true
+  if ! ip6tables -C FORWARD -j DOCKER-USER 2>/dev/null; then
+    ip6tables -I FORWARD 1 -j DOCKER-USER
+  fi
+  ip6tables -F DOCKER-USER
+  ip6tables -A DOCKER-USER -j DROP
+fi
+
+echo "Applied hardened DOCKER-USER, INPUT, and ip6tables rules (mode=$${MODE}, ext_if=$${EXT_IF}, us_geo=$${ENABLE_US_GEO})."
+FIREWALL_EOF
+chmod 0700 /opt/ut2004/apply-firewall.sh
+
+# 4. Write bootstrap script executed by ut2004-server.service
+cat <<'BOOTSTRAP_EOF' > /opt/ut2004/bootstrap-ut2004.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+SECRETS_CONF="/opt/ut2004/secrets.conf"
+SERVER_ENV="/opt/ut2004/server.env"
+DNS_ENV="/opt/ut2004/dns.env"
+RUNTIME_ENV="/opt/ut2004/runtime.env"
+DATA_DIR="/var/lib/ut2004"
+GAME_DIR="$${DATA_DIR}/game"
+RUNTIME_SYS_DIR="$${DATA_DIR}/runtime-system"
+LOGS_DIR="$${DATA_DIR}/logs"
+MODS_DIR="$${DATA_DIR}/mods"
+REDIRECT_DIR="$${DATA_DIR}/redirect"
+STAMP_FILE="$${DATA_DIR}/.base-generation"
+COMPOSE_FILE="/opt/ut2004/docker/docker-compose.yml"
+
+# 1. Read configuration safely via Python (no shell eval of secret values)
+eval_key() {
+  python3 - "$1" "$2" <<'PYEOF'
+import sys
+path, target = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\r\n")
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        if k == target:
+            print(v)
+            break
+PYEOF
+}
+
+PROJECT_ID="$(eval_key "$${SECRETS_CONF}" PROJECT_ID)"
+SERVER_ENV_SECRET_ID="$(eval_key "$${SECRETS_CONF}" SERVER_ENV_SECRET_ID)"
+DNS_ENV_SECRET_ID="$(eval_key "$${SECRETS_CONF}" DNS_ENV_SECRET_ID)"
+
+fetch_secret_to_file() {
+  local secret_id="$1"
+  local dest_path="$2"
+  local tmp_path="$${dest_path}.tmp.$$"
+  local attempt=1
+  umask 077
+  while [ "$${attempt}" -le 5 ]; do
+    if gcloud secrets versions access latest \
+      --secret="$${secret_id}" \
+      --project="$${PROJECT_ID}" > "$${tmp_path}" 2>/dev/null; then
+      chmod 0600 "$${tmp_path}"
+      mv -f "$${tmp_path}" "$${dest_path}"
+      return 0
+    fi
+    rm -f "$${tmp_path}"
+    echo "Waiting for Secret Manager access to $${secret_id} (attempt $${attempt}/5)..."
+    sleep 3
+    attempt=$((attempt + 1))
+  done
+  echo "ERROR: Failed to fetch secret '$${secret_id}' from GCP Secret Manager." >&2
+  return 1
+}
+
+echo "Fetching host configuration secrets from GCP Secret Manager..."
+fetch_secret_to_file "$${SERVER_ENV_SECRET_ID}" "$${SERVER_ENV}"
+fetch_secret_to_file "$${DNS_ENV_SECRET_ID}" "$${DNS_ENV}"
+
+# 2. Refresh US GeoIP cache and enforce host/container firewall rules
+/opt/ut2004/apply-firewall.sh --refresh
+
+ASSETS_BUCKET="$(eval_key "$${SERVER_ENV}" ASSETS_BUCKET)"
+REDIRECT_PORT="$(eval_key "$${SERVER_ENV}" REDIRECT_PORT)"
+if [ -z "$${REDIRECT_PORT}" ]; then
+  REDIRECT_PORT="8081"
+fi
+
+DNS_PROVIDER="none"
+DNS_HOSTNAME=""
+DUCKDNS_TOKEN=""
+CLOUD_DNS_MANAGED_ZONE=""
+if [ -f "$${DNS_ENV}" ]; then
+  DNS_PROVIDER="$(eval_key "$${DNS_ENV}" DNS_PROVIDER)"
+  DNS_HOSTNAME="$(eval_key "$${DNS_ENV}" DNS_HOSTNAME)"
+  DUCKDNS_TOKEN="$(eval_key "$${DNS_ENV}" DUCKDNS_TOKEN)"
+  CLOUD_DNS_MANAGED_ZONE="$(eval_key "$${DNS_ENV}" CLOUD_DNS_MANAGED_ZONE)"
+fi
+
+# 3. Fetch live external IP from GCP metadata (supports ephemeral IPs on restart)
+EXTERNAL_IP="$(curl -fsSL --retry 5 --retry-delay 2 -H 'Metadata-Flavor: Google' \
+  'http://metadata.google.internal/computeMetadata/v1/instance/network-interfaces/0/access-configs/0/external-ip')"
+PUBLIC_HOST="$${EXTERNAL_IP}"
+
+# 3b. Update Dynamic DNS so friends can bookmark one consistent hostname
+if [ "$${DNS_PROVIDER}" = "porkbun" ]; then
+  echo "Updating Porkbun DNS record ($${DNS_HOSTNAME:-porkbun}) -> $${EXTERNAL_IP}..."
+  if python3 - "$${DNS_ENV}" "$${EXTERNAL_IP}" <<'PYEOF'
+import json
+import sys
+import urllib.error
+import urllib.request
+
+dns_env_path, external_ip = sys.argv[1], sys.argv[2]
+cfg = {}
+with open(dns_env_path, "r", encoding="utf-8") as f:
+    for line in f:
+        line = line.rstrip("\r\n")
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        k, v = line.split("=", 1)
+        cfg[k] = v
+
+domain = cfg.get("PORKBUN_DOMAIN", "").strip()
+subdomain = cfg.get("PORKBUN_SUBDOMAIN", "").strip()
+api_key = cfg.get("PORKBUN_API_KEY", "").strip()
+secret_key = cfg.get("PORKBUN_SECRET_API_KEY", "").strip()
+
+if not domain or not api_key or not secret_key:
+    raise SystemExit("Missing Porkbun domain or API keys in dns.env.")
+
+base = "https://api.porkbun.com/api/json/v3/dns"
+auth = {"apikey": api_key, "secretapikey": secret_key}
+
+def post_json(url, payload):
+    data = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        raise SystemExit(f"Porkbun HTTP {e.code}: {body}")
+
+suffix = f"/{subdomain}" if subdomain else ""
+retrieve_url = f"{base}/retrieveByNameType/{domain}/A{suffix}"
+retrieved = post_json(retrieve_url, auth)
+if retrieved.get("status") != "SUCCESS":
+    raise SystemExit(f"Porkbun retrieve failed: {retrieved}")
+
+records = retrieved.get("records") or []
+if records:
+    if any(r.get("content") == external_ip for r in records):
+        print(f"Porkbun A record already points to {external_ip}.")
+        sys.exit(0)
+    edit_url = f"{base}/editByNameType/{domain}/A{suffix}"
+    payload = dict(auth, content=external_ip, ttl="600")
+    result = post_json(edit_url, payload)
+    action = "updated"
+else:
+    create_url = f"{base}/create/{domain}"
+    payload = dict(auth, name=subdomain, type="A", content=external_ip, ttl="600")
+    result = post_json(create_url, payload)
+    action = "created"
+
+if result.get("status") != "SUCCESS":
+    raise SystemExit(f"Porkbun {action} failed: {result}")
+print(f"Porkbun A record {action}: {subdomain + '.' if subdomain else ''}{domain} -> {external_ip}")
+PYEOF
+  then
+    if [ -n "$${DNS_HOSTNAME}" ]; then
+      PUBLIC_HOST="$${DNS_HOSTNAME}"
+    fi
+  else
+    echo "WARNING: Porkbun DNS update failed. Falling back to IP." >&2
+  fi
+elif [ "$${DNS_PROVIDER}" = "duckdns" ] && [ -n "$${DNS_HOSTNAME}" ] && [ -n "$${DUCKDNS_TOKEN}" ]; then
+  DUCK_SUBDOMAIN="$${DNS_HOSTNAME%.duckdns.org}"
+  echo "Updating DuckDNS record $${DUCK_SUBDOMAIN}.duckdns.org -> $${EXTERNAL_IP}..."
+  DUCK_RESP="$(printf 'url = "https://www.duckdns.org/update?domains=%s&token=%s&ip=%s"\n' \
+    "$${DUCK_SUBDOMAIN}" "$${DUCKDNS_TOKEN}" "$${EXTERNAL_IP}" | \
+    curl -fsSL --retry 3 --retry-delay 2 -K -)"
+  if [ "$${DUCK_RESP}" = "OK" ]; then
+    echo "DuckDNS update succeeded."
+    PUBLIC_HOST="$${DNS_HOSTNAME}"
+  else
+    echo "WARNING: DuckDNS update returned '$${DUCK_RESP}'. Falling back to IP." >&2
+  fi
+elif [ "$${DNS_PROVIDER}" = "cloud_dns" ] && [ -n "$${DNS_HOSTNAME}" ] && [ -n "$${CLOUD_DNS_MANAGED_ZONE}" ]; then
+  FQDN="$${DNS_HOSTNAME%.}."
+  echo "Updating GCP Cloud DNS record $${FQDN} -> $${EXTERNAL_IP} (zone: $${CLOUD_DNS_MANAGED_ZONE})..."
+  if gcloud dns record-sets update "$${FQDN}" \
+    --zone="$${CLOUD_DNS_MANAGED_ZONE}" \
+    --type=A \
+    --ttl=60 \
+    --rrdatas="$${EXTERNAL_IP}" >/dev/null 2>&1; then
+    echo "Cloud DNS record updated."
+    PUBLIC_HOST="$${DNS_HOSTNAME}"
+  elif gcloud dns record-sets create "$${FQDN}" \
+    --zone="$${CLOUD_DNS_MANAGED_ZONE}" \
+    --type=A \
+    --ttl=60 \
+    --rrdatas="$${EXTERNAL_IP}" >/dev/null 2>&1; then
+    echo "Cloud DNS record created."
+    PUBLIC_HOST="$${DNS_HOSTNAME}"
+  else
+    echo "WARNING: Failed to update Cloud DNS record $${FQDN}. Falling back to IP." >&2
+  fi
+fi
+
+# Generate a fresh 128-bit (32-hex) capability token on every boot so cleartext HTTP
+# .uz2 download paths expire automatically after each game night.
+REDIRECT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
+REDIRECT_URL="http://$${PUBLIC_HOST}:$${REDIRECT_PORT}/$${REDIRECT_TOKEN}/"
+echo "Detected external IP: $${EXTERNAL_IP} (public host: $${PUBLIC_HOST}, redirect port: $${REDIRECT_PORT})"
+
+mkdir -p "$${GAME_DIR}" "$${RUNTIME_SYS_DIR}" "$${LOGS_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
+chown 0:0 "$${GAME_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
+chown 1000:1000 "$${LOGS_DIR}"
+chmod 0750 "$${LOGS_DIR}"
+
+# 4. Pull and extract base UT2004 server assets from private GCS bucket
+BASE_OBJECT="gs://$${ASSETS_BUCKET}/base/ut2004-base.tar.gz"
+REMOTE_GEN="$(gcloud storage objects describe "$${BASE_OBJECT}" --format='value(generation)' 2>/dev/null || true)"
+if [ -z "$${REMOTE_GEN}" ]; then
+  echo "================================================================="
+  echo "Base archive not found at $${BASE_OBJECT}."
+  echo "Run .\\scripts\\upload-assets.ps1 from your workstation to upload"
+  echo "your UT2004 files, then start or restart this server."
+  echo "================================================================="
+  exit 0
+fi
+
+LOCAL_GEN="$(cat "$${STAMP_FILE}" 2>/dev/null || true)"
+if [ "$${REMOTE_GEN}" != "$${LOCAL_GEN}" ] || [ ! -d "$${GAME_DIR}/Maps" ]; then
+  echo "Downloading base UT2004 assets (generation $${REMOTE_GEN})..."
+  TMP_TAR="/tmp/ut2004-base.tar.gz"
+  rm -f "$${TMP_TAR}"
+  gcloud storage cp "$${BASE_OBJECT}" "$${TMP_TAR}"
+  echo "Extracting base UT2004 assets into $${GAME_DIR}..."
+  tar --no-same-owner --no-same-permissions -xzf "$${TMP_TAR}" -C "$${GAME_DIR}"
+  rm -f "$${TMP_TAR}"
+  chown -R 0:0 "$${GAME_DIR}"
+  chmod -R u+rwX,go+rX,go-w "$${GAME_DIR}"
+  printf '%s' "$${REMOTE_GEN}" > "$${STAMP_FILE}"
+else
+  echo "Base UT2004 assets already up to date (generation $${LOCAL_GEN})."
+fi
+
+# 5. Sync optional custom mods from GCS mods/ prefix
+if gcloud storage ls "gs://$${ASSETS_BUCKET}/mods/" >/dev/null 2>&1; then
+  echo "Syncing custom mods from gs://$${ASSETS_BUCKET}/mods/..."
+  gcloud storage rsync --recursive --delete-unmatched-destination-objects \
+    "gs://$${ASSETS_BUCKET}/mods/" "$${MODS_DIR}/"
+  chown -R 0:0 "$${MODS_DIR}"
+  chmod -R u+rwX,go+rX,go-w "$${MODS_DIR}"
+else
+  echo "No mods/ prefix found in gs://$${ASSETS_BUCKET}; skipping mod sync."
+fi
+
+# 6. Build runtime.env (0600) with live ephemeral REDIRECT_TOKEN and REDIRECT_URL for Docker Compose
+umask 077
+grep -Ev '^(REDIRECT_TOKEN|REDIRECT_URL)=' "$${SERVER_ENV}" > "$${RUNTIME_ENV}"
+printf '\nREDIRECT_TOKEN=%s\nREDIRECT_URL=%s\n' "$${REDIRECT_TOKEN}" "$${REDIRECT_URL}" >> "$${RUNTIME_ENV}"
+chmod 0600 "$${RUNTIME_ENV}"
+
+# 7. Build (cached after first boot) and start containers cleanly
+echo "Starting UT2004 Docker Compose stack..."
+docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" down --remove-orphans || true
+docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d --build
+echo "UT2004 server stack is up."
+BOOTSTRAP_EOF
+chmod 0700 /opt/ut2004/bootstrap-ut2004.sh
+
+# 5. Write guardian script that recovers from unexpected runtime container exits by always
+#    re-running ut2004-init first (wiping runtime-system and rebuilding pristine UT2004.ini)
+cat <<'GUARDIAN_EOF' > /opt/ut2004/guardian-ut2004.sh
+#!/usr/bin/env bash
+set -euo pipefail
+
+COMPOSE_FILE="/opt/ut2004/docker/docker-compose.yml"
+RUNTIME_ENV="/opt/ut2004/runtime.env"
+
+# Exit cleanly if base game assets have not been uploaded yet
+if [ ! -f "$${RUNTIME_ENV}" ] || ! docker container inspect ut2004-server >/dev/null 2>&1; then
+  exit 0
+fi
+
+while systemctl is-active --quiet ut2004-server.service; do
+  docker wait ut2004-server >/dev/null 2>&1 &
+  WAIT_SRV=$!
+  docker wait ut2004-redirect >/dev/null 2>&1 &
+  WAIT_RED=$!
+
+  wait -n "$${WAIT_SRV}" "$${WAIT_RED}" 2>/dev/null || true
+  kill "$${WAIT_SRV}" "$${WAIT_RED}" 2>/dev/null || true
+  wait "$${WAIT_SRV}" "$${WAIT_RED}" 2>/dev/null || true
+
+  if ! systemctl is-active --quiet ut2004-server.service; then
+    exit 0
+  fi
+
+  sleep 3
+
+  SRV_RUNNING="$(docker inspect -f '{{.State.Running}}' ut2004-server 2>/dev/null || echo false)"
+  RED_RUNNING="$(docker inspect -f '{{.State.Running}}' ut2004-redirect 2>/dev/null || echo false)"
+
+  if [ "$${SRV_RUNNING}" != "true" ]; then
+    echo "ut2004-server exited; re-running ut2004-init to wipe runtime-system and rebuild clean UT2004.ini..."
+    docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d --force-recreate ut2004-init ut2004 redirect
+  elif [ "$${RED_RUNNING}" != "true" ]; then
+    echo "ut2004-redirect exited; restarting redirect container..."
+    docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d redirect
+  fi
+done
+GUARDIAN_EOF
+chmod 0700 /opt/ut2004/guardian-ut2004.sh
+
+# 6. Install systemd units:
+#    - ut2004-firewall.service: enabled early-boot unit ordered BEFORE docker.service
+#    - ut2004-server.service: orchestrates Secret Manager pull, GeoIP refresh, DNS, GCS sync, and compose stack
+#    - ut2004-guardian.service: ensures any runtime crash forces a clean ut2004-init rebuild
+cat <<'FW_UNIT_EOF' > /etc/systemd/system/ut2004-firewall.service
+[Unit]
+Description=UT2004 Host & Container Firewall Hardening (Pre-Docker)
+DefaultDependencies=no
+After=systemd-sysctl.service local-fs.target
+Before=network-pre.target docker.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/ut2004/apply-firewall.sh --offline
+
+[Install]
+WantedBy=multi-user.target
+FW_UNIT_EOF
+chmod 0644 /etc/systemd/system/ut2004-firewall.service
+
+cat <<'UNIT_EOF' > /etc/systemd/system/ut2004-server.service
+[Unit]
+Description=UT2004 Dedicated Server (Docker Compose)
+After=network-online.target docker.service ut2004-firewall.service
+Wants=network-online.target ut2004-guardian.service
+Requires=docker.service ut2004-firewall.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/opt/ut2004/bootstrap-ut2004.sh
+ExecStop=/usr/bin/docker compose -f /opt/ut2004/docker/docker-compose.yml down --remove-orphans
+TimeoutStartSec=900
+
+[Install]
+WantedBy=multi-user.target
+UNIT_EOF
+chmod 0644 /etc/systemd/system/ut2004-server.service
+
+cat <<'GUARDIAN_UNIT_EOF' > /etc/systemd/system/ut2004-guardian.service
+[Unit]
+Description=UT2004 Clean-Init Runtime Crash Guardian
+After=ut2004-server.service
+BindsTo=ut2004-server.service
+PartOf=ut2004-server.service
+
+[Service]
+Type=simple
+ExecStart=/opt/ut2004/guardian-ut2004.sh
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=ut2004-server.service
+GUARDIAN_UNIT_EOF
+chmod 0644 /etc/systemd/system/ut2004-guardian.service
+
+systemctl daemon-reload
+systemctl enable ut2004-firewall.service
+systemctl start ut2004-firewall.service
+systemctl restart ut2004-server.service

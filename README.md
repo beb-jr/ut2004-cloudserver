@@ -1,0 +1,253 @@
+# UT2004 Cloud Server (GCP + Terraform + Docker)
+
+A private, security-hardened, on-demand **Unreal Tournament 2004** dedicated server on Google Cloud Platform (`us-east1`), designed for 5–10 friends plus bots with **zero client-side installs**.
+
+## Features
+- **Modernized Server Engine:** Automatically pulls the latest native 64-bit Linux **OldUnreal UT2004 patch (v3374+)** during container build. Network-compatible with stock v3369 clients (Steam, GOG, or DVD + ECE Bonus Pack).
+- **Zero-Install Friends Experience:** Built-in `xVoting` MapVote lets players vote for the next map and game mode in-game. Any custom maps/mutators are auto-compressed to `.uz2` and served via an isolated HTTP redirect container.
+- **Private & Password-Protected:** Unlisted from public master servers (`DoUplink=False`) and protected by a required join password prompted interactively during `terraform apply`.
+- **Bots Auto-Fill:** `MinPlayers=10` (configurable) fills open slots with bots that dynamically adjust skill and keep teams balanced as friends join.
+- **Secure WebAdmin:** UT2004's legacy HTTP WebAdmin binds strictly to `127.0.0.1:8080` on the VM and is accessed only over a **GCP IAP SSH tunnel**.
+- **On-Demand Cost Savings:** Start the VM for game night and stop it when finished so compute billing pauses at `$0`.
+
+---
+
+## Architecture & Security Summary
+- **US-Only GeoIP Filtering (Pre-Docker, Fail-Closed):** An early-boot `ut2004-firewall.service` (ordered `Before=docker.service`) and kernel `ipset` + `iptables` (`DOCKER-USER`) load ~30,000 Python-validated US IPv4 CIDRs (cached 7 days, auto-refreshed from `ipdeny.com` with `ipverse` fallback) and drop non-US traffic before `hashlimit`/`conntrack` or container startup (failing closed if unavailable), while `ip6tables` drops all IPv6 container forwarding. *(If a friend travels abroad, add their IP to `geo_extra_allowed_cidrs` in `terraform\terraform.tfvars`.)*
+- **Zero Container Outbound Egress, DNS & Lateral Isolation:** Runtime containers live on a dedicated `172.28.0.0/24` bridge (`enable_icc=false`, blocking inter-container traffic) where `DOCKER-USER` and `INPUT` block all non-`ESTABLISHED` outbound, lateral, host-service, and DNS/metadata traffic (`169.254.169.254`). Even a theoretical 0-day RCE in UT2004 cannot open a reverse shell, exfiltrate over DNS, or pivot to Nginx/host services.
+- **Ephemeral Capability-Gated `.uz2` Redirect & Flood Protection:** `.uz2` downloads are served under a fresh per-boot 128-bit (32-hex) capability path (`http://<host>:8081/<token>/`) handed only to clients that already authenticated with `GamePassword` on `7777/udp`, with direct server-disk `Engine.ChannelDownload` disabled (`DownloadManagers=IpDrv.HTTPDownload` only). `iptables` `hashlimit` caps pre-`ESTABLISHED` UDP query traffic (`7778/udp` at `10/sec` burst `20`) and `NEW` game handshakes (`7777/udp` at `5/sec` burst `15`) per IP; Nginx enforces `GET`/`HEAD`-only, Slowloris timeouts, `10` concurrent connections per IP server-wide, and `20r/s` (burst `30`); UT2004 enforces `LoginDelaySeconds=5`, `MaxConnPerIPPerMinute=8`, and `AllowPlayerPortUnreach=False`.
+- **GCP Firewall:** Only `UDP 7777-7778` (game/query) and `TCP 8081` (token-gated read-only `.uz2` redirect) are reachable externally. SSH (`TCP 22`) is restricted exclusively to Google IAP (`35.235.240.0/20`).
+- **GCP Secret Manager, Least-Privilege IAM & Metadata Isolation:** `server.env` and `dns.env` are stored in **GCP Secret Manager** (never in GCE `startup-script` instance metadata). The VM Service Account only has `roles/storage.objectViewer` on the single private assets bucket plus `roles/secretmanager.secretAccessor` scoped strictly to its two secrets, and `DOCKER-USER` drops all container traffic to `169.254.169.254`.
+- **Init/Runtime Container Split, Unprivileged Compression & Clean Crash Recovery:** Multi-stage `Dockerfile` enforces fail-closed SHA-256 verification of the OldUnreal patch and runs patch overlay, unprivileged (`UID 1000`) `.uz2` compression, and clean `Default.ini` merging in a one-shot `ut2004-init` container. The long-running `ut2004-server` image removes `curl`, `jq`, `bzip2`, and `python3`, runs as `UID 1000` (`/usr/sbin/nologin`) with `read_only: true` rootfs, read-only game assets (`/ut2004:ro`), sticky-locked `0:0` `System` binaries/packages, `noexec,nosuid,nodev` `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/RAM/PID limits, and **no mount access to `/redirect`**. A systemd `ut2004-guardian.service` ensures any runtime `ucc-bin` exit forces `ut2004-init` to wipe `runtime-system` and regenerate `UT2004.ini` before `ut2004-server` starts again.
+- **OS Hardening:** Debian 12 Shielded VM (Secure Boot, vTPM, Integrity Monitoring), OS Login enabled, `block-project-ssh-keys` & `serial-port-enable=FALSE` enforced, kernel network `sysctl` hardening applied, and `unattended-upgrades` enabled.
+- **Voice Chat Disabled:** `bEnableVoiceChat=False` removes legacy voice attack surface (use Discord or similar).
+
+---
+
+## Prerequisites & Installing Terraform (Windows)
+
+### Option 1: Install via `winget` (Recommended)
+Open **PowerShell** and run:
+```powershell
+winget install Hashicorp.Terraform
+winget install Google.CloudSDK
+```
+Close and reopen PowerShell so your `PATH` updates, then verify both tools:
+```powershell
+terraform -version
+gcloud --version
+```
+
+### Option 2: Manual ZIP Install (If `winget` isn't available)
+1. Download the **Windows AMD64** ZIP from [developer.hashicorp.com/terraform/install](https://developer.hashicorp.com/terraform/install).
+2. Extract `terraform.exe` into `C:\Tools\terraform\`.
+3. Open Start Menu → search **Edit environment variables for your account** → select `Path` → **Edit** → **New** → add `C:\Tools\terraform`.
+4. Open a new PowerShell window and run `terraform -version`.
+
+*(Other prerequisites: a GCP project with billing enabled, and your own copy of UT2004 with v3369 / ECE Bonus Pack recommended.)*
+
+Authenticate locally:
+```powershell
+gcloud auth login
+gcloud auth application-default login
+gcloud config set project YOUR_GCP_PROJECT_ID
+```
+
+---
+
+## One-Time Setup
+
+### 1. Configure Terraform Variables
+```powershell
+Copy-Item terraform\terraform.tfvars.example terraform\terraform.tfvars
+```
+Edit `terraform\terraform.tfvars` and set `project_id` to your GCP project ID (and optionally set `game_password` there so `apply`/`destroy` don't prompt every run, or leave it commented out to enter it interactively). The defaults are already configured for:
+- `region = "us-east1"`, `zone = "us-east1-b"`
+- `min_players = 10`, `max_players = 16`
+- `use_static_ip = false` (ephemeral IP, `$0` while stopped)
+
+### Consistent DNS Name Setup (Recommended)
+So your friends can bookmark one permanent address instead of getting a new IP every game night, configure **Dynamic DNS** in `terraform\terraform.tfvars` (the VM updates the record automatically on every boot):
+
+- **Option A — Your own domain via Porkbun (Free API, keeps `$0` idle IP cost):**
+  1. Sign in to Porkbun → **Account → API Access**, create an API key (`pk1_...`) and secret key (`sk1_...`).
+  2. Go to **Domain Management** → click **Details** on your domain → toggle **API Access** to **ON** (Porkbun requires this per domain).
+  3. Add these lines to `terraform\terraform.tfvars`:
+     ```hcl
+     dns_provider           = "porkbun"
+     porkbun_domain         = "example.com"
+     porkbun_subdomain      = "ut2004"             # Points ut2004.example.com to the VM
+     porkbun_api_key        = "pk1_your_api_key"
+     porkbun_secret_api_key = "sk1_your_secret_key"
+     ```
+  On each boot, the VM creates or updates the `A` record via Porkbun API v3 (`TTL 600` — Porkbun's minimum 10 minutes). Starting the VM a few minutes before game night ensures everyone resolves the updated IP cleanly. Your Porkbun keys are stored in GCP Secret Manager, fetched host-only into `/opt/ut2004/dns.env` (`0600`), and are **never** stored in VM metadata or passed into the UT2004 container.
+
+- **Option B — DuckDNS (Free subdomain, keeps `$0` idle IP cost):**
+  1. Sign in at [https://www.duckdns.org](https://www.duckdns.org).
+  2. Create a free subdomain (for example `my-ut2004`, giving `my-ut2004.duckdns.org`).
+  3. Copy your token from the top of the page and add these lines to `terraform\terraform.tfvars`:
+     ```hcl
+     dns_provider  = "duckdns"
+     dns_hostname  = "my-ut2004.duckdns.org"
+     duckdns_token = "paste-your-duckdns-token-here"
+     ```
+  Your token is stored in GCP Secret Manager, fetched host-only into `/opt/ut2004/dns.env` (`0600`), and is **never** stored in VM metadata or passed into the UT2004 container.
+
+- **Option C — Your own domain via GCP Cloud DNS:**
+  If you already manage a domain in a GCP Cloud DNS managed zone:
+  ```hcl
+  dns_provider           = "cloud_dns"
+  dns_hostname           = "ut2004.example.com"
+  cloud_dns_managed_zone = "your-zone-name"
+  ```
+  Terraform automatically enables `dns.googleapis.com` and grants the VM service account DNS record update access.
+
+### 2. Provision the GCP Infrastructure
+```powershell
+terraform -chdir=terraform init
+terraform -chdir=terraform apply
+```
+If `game_password` wasn't set in `terraform\terraform.tfvars`, Terraform will prompt you interactively for `var.game_password`, then create the isolated VPC/firewall rules, private GCS bucket, least-privilege service account, and the Debian 12 VM.
+
+### 3. Upload Your UT2004 Server Assets (Private GCS Bucket)
+Point the upload script at your local UT2004 installation folder (it skips client-only files like `Music`, `Cache`, `Demos`, `*.exe`, and `*.dll`):
+```powershell
+.\scripts\upload-assets.ps1 -Ut2004Path "C:\Path\To\UT2004"
+```
+Your game assets stay strictly in your private GCS bucket (`public_access_prevention = "enforced"`) and are never committed to Git.
+
+### 4. Start the Server for the First Time
+Wait ~2 minutes after `terraform apply` for the initial startup script (Docker installation & first image build) to finish, or trigger/restart the service over IAP SSH:
+```powershell
+gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command="sudo systemctl restart ut2004-server"
+```
+*(The first run downloads the OldUnreal Linux patch and builds the Docker image, which takes ~2–3 minutes. Subsequent game-night startups reuse the cached image and come up in ~30 seconds.)*
+
+---
+
+## Game-Night Workflow
+
+### Start the Server
+```powershell
+.\scripts\start.ps1
+```
+Raw `gcloud` equivalent:
+```powershell
+gcloud compute instances start ut2004-server --zone=us-east1-b --project=YOUR_GCP_PROJECT_ID
+```
+`start.ps1` prints the live external IP and a ready-to-paste Discord message.
+
+### Stop the Server (When Done Playing)
+```powershell
+.\scripts\stop.ps1
+```
+Raw `gcloud` equivalent:
+```powershell
+gcloud compute instances stop ut2004-server --zone=us-east1-b --project=YOUR_GCP_PROJECT_ID
+```
+
+### Open WebAdmin (Browser Control Panel)
+While the VM is running, run:
+```powershell
+.\scripts\webadmin.ps1
+```
+This opens a secure IAP SSH tunnel and prints your auto-generated admin password. Open:
+```text
+http://127.0.0.1:8080/ServerAdmin
+```
+Press `Ctrl+C` in the terminal window when done to close the tunnel.
+
+To retrieve your WebAdmin password anytime:
+```powershell
+terraform -chdir=terraform output -raw webadmin_password
+```
+
+---
+
+## How Friends Connect (Zero Client Installs)
+Share the hostname (if DNS is configured) or IP printed by `.\scripts\start.ps1`:
+1. Open UT2004.
+2. Press `~` (tilde) or `F5` to open the console (or add the hostname/IP to **Favorites** in the server browser).
+3. Run:
+   ```text
+   open <HOSTNAME_OR_IP>:7777
+   ```
+4. Enter the server join password (printed by `.\scripts\start.ps1`).
+
+---
+
+## Included Game Modes (In-Game MapVote)
+At the end of every match, the built-in **MapVote** window opens automatically.
+
+**14 stock modes ready out of the box (zero downloads):**
+- DeathMatch (`DM`)
+- Team DeathMatch (`TDM`)
+- Capture The Flag (`CTF`)
+- Vehicle CTF (`VCTF`)
+- Onslaught (`ONS`)
+- Assault (`AS`)
+- Bombing Run (`BR`)
+- Double Domination (`DOM`)
+- Last Man Standing (`LMS`)
+- Invasion (`INV` — co-op wave survival)
+- Mutant (`MUT`)
+- InstaGib DeathMatch (`iDM`)
+- InstaGib Team DeathMatch (`iTDM`)
+- InstaGib CTF (`iCTF`)
+
+**Auto-enabled mod-powered modes (upload once, auto-downloaded to friends):**
+- **Team Arena Master (`TAM`) & Freon / Freeze Tag (`FRN`)** — automatically added to MapVote when any `3SPN*.u` package (e.g., `3SPN_v3.141` / `3SPNv3141.u`) is uploaded via `.\scripts\upload-mod.ps1`.
+- **UTComp (`UTCompv17a`) & Smarter Bots (`SmarterBots`)** — automatically enabled as mutators when uploaded (controlled by `auto_enable_mods = true`).
+
+---
+
+## Adding Recommended Mods (Auto-Downloaded by Clients)
+Install the three recommended mods (SHA-1 verified from [Unreal Archive](https://unrealarchive.org)) in one command:
+```powershell
+.\scripts\install-recommended-mods.ps1
+```
+This installs:
+- **`3SPN_v3.141`** — adds **Team ArenaMaster v3 (`TAM`)**, **ArenaMaster v3 (`AM`)**, and **Freon / Freeze Tag (`Freon`)** modes (auto-added to MapVote)
+- **`SmarterBots`** (by Wormbo) — removes lower-difficulty movement handicaps so bots dodge-jump and fight smarter (`SmarterBots.MutSmartBots`)
+- **`UTCompv17a`** — bright skins, hit sounds, damage numbers, and improved netcode (`utcompv17a.MutUTComp`)
+
+To upload any additional custom `.ut2` maps or mods manually:
+```powershell
+.\scripts\upload-mod.ps1 -ModPath "C:\Downloads\SomeModFolder"
+```
+To add any *other* mutator at server startup, set `extra_mutators` in `terraform\terraform.tfvars` (for example `extra_mutators = "MyMod.MutMyMod"`), re-run `terraform -chdir=terraform apply`, and restart the VM/service. On boot, the server automatically:
+1. Syncs `gs://<bucket>/mods/` into the VM
+2. Compresses `.ut2`, `.u`, `.utx`, `.usx`, `.uax`, `.ukx` into `.uz2` for fast HTTP redirect downloads
+3. Registers custom `.u` files under `ServerPackages` in `UT2004.ini`
+4. Adds `TAM`/`FRN` to MapVote (if `3SPN*.u` is present) and enables `UTComp`/`SmarterBots` mutators (if `auto_enable_mods = true`)
+
+> If a `.u` package is server-only and should **not** be sent to clients, place an empty `<PackageName>.noserverpackage` file beside it before uploading.
+
+---
+
+## Changing Config or Passwords Later
+`ut2004-server.service` pulls the latest `server.env` and `dns.env` versions from GCP Secret Manager on every start/boot. After editing `terraform\terraform.tfvars`, update Secret Manager via `terraform apply` and restart the service (or simply stop/start the VM):
+```powershell
+terraform -chdir=terraform apply
+gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command="sudo systemctl restart ut2004-server"
+```
+
+---
+
+## Troubleshooting
+- **Check server logs:**
+  ```powershell
+  gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command="sudo journalctl -u ut2004-server -n 80 --no-pager && sudo docker logs --tail 80 ut2004-server"
+  ```
+- **Check redirect container:**
+  ```powershell
+  gcloud compute ssh ut2004-server --zone=us-east1-b --tunnel-through-iap --command="sudo docker ps && ls -la /var/lib/ut2004/redirect"
+  ```
+- **OldUnreal patch URL changed:** Pin a specific Linux `amd64` `.tar.bz2` release URL and its 64-character `oldunreal_patch_sha256` checksum from [OldUnreal/UT2004Patches releases](https://github.com/OldUnreal/UT2004Patches/releases) in `terraform\terraform.tfvars`.
+
+---
+
+## Estimated Monthly Cost (`us-east1`)
+- **On-demand (e.g., ~20 hours/month):** ~$1–3/month (mostly 30 GB `pd-balanced` boot disk + ~2 GB GCS storage; compute is `$0` when stopped)
+- **Always-on (`e2-small`):** ~$13–15/month
+- **Optional static IP (`use_static_ip = true`):** Adds a small hourly charge while the VM is stopped.

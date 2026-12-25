@@ -1,2 +1,18 @@
 # Auto detect text files and perform LF normalization
 * text=auto
+
+# Enforce LF for Linux, container, and Terraform files
+*.sh text eol=lf
+*.py text eol=lf
+*.conf text eol=lf
+*.tmpl text eol=lf
+*.tftpl text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+Dockerfile text eol=lf
+*.tf text eol=lf
+*.tfvars.example text eol=lf
+*.ini text eol=lf
+
+# Enforce CRLF for Windows PowerShell scripts
+*.ps1 text eol=crlf

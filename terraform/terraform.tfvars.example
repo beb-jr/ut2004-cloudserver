@@ -1,0 +1,51 @@
+# Copy this file to terraform.tfvars (git-ignored) and set your GCP project ID.
+project_id = "your-gcp-project-id"
+
+# On-demand region & zone in US East
+region = "us-east1"
+zone   = "us-east1-b"
+
+# Private game join password (uncomment in your git-ignored terraform.tfvars to avoid prompts on apply/destroy,
+# or leave commented out to be prompted interactively by Terraform):
+# game_password = "replace-with-your-join-password"
+
+# Consistent DNS hostname (so friends never need a new IP each game night)
+# Option A (your own domain via Porkbun API v3 - free, keeps $0 idle IP cost):
+# dns_provider           = "porkbun"
+# porkbun_domain         = "example.com"
+# porkbun_subdomain      = "ut2004"             # Creates/updates ut2004.example.com
+# porkbun_api_key        = "pk1_your_api_key"
+# porkbun_secret_api_key = "sk1_your_secret_key"
+#
+# Option B (free subdomain via DuckDNS - https://www.duckdns.org):
+# dns_provider  = "duckdns"
+# dns_hostname  = "your-ut2004-server.duckdns.org"
+# duckdns_token = "paste-your-duckdns-token-here"
+#
+# Option C (own domain hosted in GCP Cloud DNS):
+# dns_provider           = "cloud_dns"
+# dns_hostname           = "ut2004.example.com"
+# cloud_dns_managed_zone = "your-zone-name"
+
+# Optional tuning (defaults shown)
+# machine_type         = "e2-small"
+# disk_size_gb         = 30
+# instance_name        = "ut2004-server"
+# assets_bucket_name   = ""                # Leave empty to auto-generate unique name
+# assets_force_destroy = false             # False protects uploaded ~2 GB UT2004 assets during terraform destroy
+# use_static_ip        = false             # True reserves a static IP (small idle fee when stopped)
+# server_name          = "UT2004 Friends Server"
+# webadmin_username    = "admin"
+# webadmin_password    = ""                # Leave empty to auto-generate strong random password
+# min_players          = 10                # Bots fill empty slots up to this count
+# max_players          = 16
+# redirect_port        = 8081
+# allowed_client_cidrs      = ["0.0.0.0/0"]     # Optionally lock down to friends' public IPs (/32)
+# enable_us_geo_restriction = true              # Drop non-US IPv4 traffic via kernel ipset + iptables
+# geo_extra_allowed_cidrs   = []                # Extra non-US CIDRs (e.g. ["203.0.113.10/32"]) for travelers
+# oldunreal_patch_url       = ""                # Optional pinned release URL from OldUnreal/UT2004Patches
+# oldunreal_patch_sha256    = ""                # Required 64-hex SHA-256 checksum when oldunreal_patch_url is set
+# start_map            = "DM-Rankin"
+# start_gametype       = "XGame.xTeamGame"
+# auto_enable_mods     = true              # Auto-enable uploaded SmarterBots / UTComp mutators
+# extra_mutators       = ""                # e.g. "SmarterBots.MutSmartBots"

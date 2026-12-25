@@ -1,0 +1,31 @@
+# Terraform local state and cache
+**/.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+crash.*.log
+*.tfvars
+!*.tfvars.example
+*.tfplan
+tfplan
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+
+# Local environment and secrets
+.env
+*.env
+
+# Temporary staging and packaged game archives (never commit game assets)
+staging/
+*.tar.gz
+*.tar.bz2
+*.uz2
+*.ut2
+*.utx
+*.usx
+*.uax
+*.ukx
