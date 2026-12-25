@@ -37,6 +37,8 @@ fi
 
 # 1b. Kernel network sysctl hardening (SYN flood cookies, strict reverse-path filtering, no ICMP redirects/source-routing)
 cat <<'SYSCTL_EOF' > /etc/sysctl.d/99-ut2004-hardening.conf
+# Required for Docker bridge NAT/forwarding; overrides /etc/sysctl.d/60-gce-network-security.conf (net.ipv4.ip_forward=0)
+net.ipv4.ip_forward = 1
 net.ipv4.tcp_syncookies = 1
 net.ipv4.icmp_echo_ignore_broadcasts = 1
 net.ipv4.icmp_ignore_bogus_error_responses = 1
@@ -364,23 +366,25 @@ fetch_secret_to_file() {
   local secret_id="$1"
   local dest_path="$2"
   local tmp_path="$${dest_path}.tmp.$$"
-  local attempt=1
-  umask 077
-  while [ "$${attempt}" -le 5 ]; do
-    if gcloud secrets versions access latest \
-      --secret="$${secret_id}" \
-      --project="$${PROJECT_ID}" > "$${tmp_path}" 2>/dev/null; then
-      chmod 0600 "$${tmp_path}"
-      mv -f "$${tmp_path}" "$${dest_path}"
-      return 0
-    fi
-    rm -f "$${tmp_path}"
-    echo "Waiting for Secret Manager access to $${secret_id} (attempt $${attempt}/5)..."
-    sleep 3
-    attempt=$((attempt + 1))
-  done
-  echo "ERROR: Failed to fetch secret '$${secret_id}' from GCP Secret Manager." >&2
-  return 1
+  (
+    local attempt=1
+    umask 077
+    while [ "$${attempt}" -le 5 ]; do
+      if gcloud secrets versions access latest \
+        --secret="$${secret_id}" \
+        --project="$${PROJECT_ID}" > "$${tmp_path}" 2>/dev/null; then
+        chmod 0600 "$${tmp_path}"
+        mv -f "$${tmp_path}" "$${dest_path}"
+        exit 0
+      fi
+      rm -f "$${tmp_path}"
+      echo "Waiting for Secret Manager access to $${secret_id} (attempt $${attempt}/5)..."
+      sleep 3
+      attempt=$((attempt + 1))
+    done
+    echo "ERROR: Failed to fetch secret '$${secret_id}' from GCP Secret Manager." >&2
+    exit 1
+  )
 }
 
 echo "Fetching host configuration secrets from GCP Secret Manager..."
@@ -531,6 +535,7 @@ echo "Detected external IP: $${EXTERNAL_IP} (public host: $${PUBLIC_HOST}, redir
 
 mkdir -p "$${GAME_DIR}" "$${RUNTIME_SYS_DIR}" "$${LOGS_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
 chown 0:0 "$${GAME_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
+chmod 0755 "$${GAME_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
 chown 1000:1000 "$${LOGS_DIR}"
 chmod 0750 "$${LOGS_DIR}"
 
@@ -625,7 +630,7 @@ while systemctl is-active --quiet ut2004-server.service; do
     docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d --force-recreate ut2004-init ut2004 redirect
   elif [ "$${RED_RUNNING}" != "true" ]; then
     echo "ut2004-redirect exited; restarting redirect container..."
-    docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d redirect
+    docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" up -d --no-deps redirect
   fi
 done
 GUARDIAN_EOF

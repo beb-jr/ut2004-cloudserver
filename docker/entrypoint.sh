@@ -87,6 +87,8 @@ fi
 # 4. Install drop-in custom mods from /ut2004-mods and auto-compress .uz2 files as unprivileged UID 1000
 PKG_LIST="/tmp/custom-server-packages.txt"
 : > "${PKG_LIST}"
+chown 0:0 "${REDIRECT_ROOT}"
+chmod 0755 "${REDIRECT_ROOT}"
 COMPRESS_WORK="${REDIRECT_ROOT}/.compress-work"
 rm -rf "${COMPRESS_WORK}"
 mkdir -p "${COMPRESS_WORK}"
