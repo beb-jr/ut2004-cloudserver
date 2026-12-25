@@ -34,6 +34,7 @@ $mods = @(
         Name     = "Team ArenaMaster / Freon (3SPN v3.141)"
         FileName = "3SPN_v3.141.zip"
         Sha1     = "260f0e561db203b69bf0d12f898b57c949facfa8"
+        Sha256   = "039ae4e46bea8d4d1c39ef74978f019f0c4ec5fcc0a6589247040a89381bd6de"
         Urls     = @(
             "https://unreal-archive-files-na.s3.ca-east-tor.io.cloud.ovh.net/gametypes/Unreal%20Tournament%202004/team-arenamaster/3SPN_v3.141.zip",
             "https://unreal-archive-files-eu.s3.de.io.cloud.ovh.net/gametypes/Unreal%20Tournament%202004/team-arenamaster/3SPN_v3.141.zip"
@@ -43,6 +44,7 @@ $mods = @(
         Name     = "Smarter Bots (Wormbo)"
         FileName = "SmarterBots.zip"
         Sha1     = "72c225f99b5c7ae65643a5dfd82e89a0688fab3f"
+        Sha256   = "de33b52726da113dce4344c89ee2b3e9dc7b409acba4a611fd0aae7bee15d06c"
         Urls     = @(
             "https://unreal-archive-files-na.s3.ca-east-tor.io.cloud.ovh.net/Unreal%20Tournament%202004/Mutators/S/7/2/c225f9/SmarterBots.zip",
             "https://unreal-archive-files-eu.s3.de.io.cloud.ovh.net/Unreal%20Tournament%202004/Mutators/S/7/2/c225f9/SmarterBots.zip"
@@ -52,6 +54,7 @@ $mods = @(
         Name     = "UTComp v1.7a"
         FileName = "utcompv17a_116.zip"
         Sha1     = "641c30db47038d53489e28168daae7e043a8abe6"
+        Sha256   = "5d5419bacfb4692cf3c836d24b46ade906fd30052b3294142b7b143f5c8a5e93"
         Urls     = @(
             "https://unreal-archive-files-na.s3.ca-east-tor.io.cloud.ovh.net/Unreal%20Tournament%202004/Mutators/U/6/4/1c30db/utcompv17a_116.zip",
             "https://unreal-archive-files-eu.s3.de.io.cloud.ovh.net/Unreal%20Tournament%202004/Mutators/U/6/4/1c30db/utcompv17a_116.zip"
@@ -59,7 +62,17 @@ $mods = @(
     }
 )
 
-$allowedExts = @(".ut2", ".u", ".utx", ".usx", ".uax", ".ukx", ".int", ".ucl", ".ini")
+$allowedExts = @(".ut2", ".u", ".utx", ".usx", ".uax", ".ukx", ".int", ".ucl", ".ini", ".noserverpackage")
+$reservedPackages = @(
+    "assaultbp.u", "bonuspack.u", "core.u", "editor.u", "engine.u", "fire.u",
+    "gameplay.u", "gui2k4.u", "ipdrv.u", "onslaught.u", "onslaughtbp.u",
+    "onslaughtfull.u", "skaarjpack.u", "skaarjpack_rc.u", "streamlinefx.u",
+    "unrealed.u", "unrealgame.u", "ut2k4assault.u", "ut2k4assaultfull.u",
+    "utclassic.u", "utv2004c.u", "utv2004s.u", "uweb.u", "vehicles.u",
+    "xadmin.u", "xeffects.u", "xgame.u", "xgame_rc.u", "xinterface.u",
+    "xpickups.u", "xpickups_rc.u", "xvoting.u", "xweapons.u", "xweapons_rc.u",
+    "xwebadmin.u"
+)
 $destPrefix = "gs://$BucketName/mods/"
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ut2004-mods-" + [Guid]::NewGuid().ToString("N"))
 
@@ -93,10 +106,11 @@ try {
             throw "SHA-1 mismatch for $($mod.FileName)! Expected $($mod.Sha1), got $actualSha1."
         }
         $actualSha256 = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($mod.ContainsKey("Sha256") -and (-not [string]::IsNullOrWhiteSpace($mod["Sha256"]))) {
-            if ($actualSha256 -ne $mod["Sha256"].ToLowerInvariant()) {
-                throw "SHA-256 mismatch for $($mod.FileName)! Expected $($mod['Sha256']), got $actualSha256."
-            }
+        if ((-not $mod.ContainsKey("Sha256")) -or [string]::IsNullOrWhiteSpace($mod["Sha256"])) {
+            throw "Missing required SHA-256 hash definition for $($mod.FileName)."
+        }
+        if ($actualSha256 -ne $mod["Sha256"].ToLowerInvariant()) {
+            throw "SHA-256 mismatch for $($mod.FileName)! Expected $($mod['Sha256']), got $actualSha256."
         }
         Write-Host "Integrity verified (SHA-1: $actualSha1 | SHA-256: $actualSha256)" -ForegroundColor Green
 
@@ -118,6 +132,10 @@ try {
             }
             $ext = $_.Extension.ToLowerInvariant()
             $nameLower = $_.Name.ToLowerInvariant()
+            if ($reservedPackages -contains $nameLower) {
+                Write-Warning "Skipping reserved core engine package inside $($mod.FileName): $($_.FullName)"
+                return $false
+            }
             ($allowedExts -contains $ext) -and ($reservedInis -notcontains $nameLower)
         })
 

@@ -13,12 +13,12 @@ A private, security-hardened, on-demand **Unreal Tournament 2004** dedicated ser
 ---
 
 ## Architecture & Security Summary
-- **US-Only GeoIP Filtering (Pre-Docker, Fail-Closed):** An early-boot `ut2004-firewall.service` (ordered `Before=docker.service`) and kernel `ipset` + `iptables` (`DOCKER-USER`) load ~30,000 Python-validated US IPv4 CIDRs (cached 7 days, auto-refreshed from `ipdeny.com` with `ipverse` fallback) and drop non-US traffic before `hashlimit`/`conntrack` or container startup (failing closed if unavailable), while `ip6tables` drops all IPv6 container forwarding. *(If a friend travels abroad, add their IP to `geo_extra_allowed_cidrs` in `terraform\terraform.tfvars`.)*
+- **US-Only GeoIP Filtering (Pre-Docker, Pre-Conntrack, Fail-Closed):** An early-boot `ut2004-firewall.service` (ordered `Before=docker.service`) and kernel `ipset` + `iptables` (`raw PREROUTING` chain `UT2004-RAW` + `DOCKER-USER`) load ~30,000 Python-validated US IPv4 CIDRs (cached 7 days, auto-refreshed from `ipdeny.com` with `ipverse` fallback) and drop non-US traffic before `conntrack`/`hashlimit` or container startup (failing closed if unavailable), while `ip6tables` drops all IPv6 container forwarding. *(If a friend travels abroad, add their IP to `geo_extra_allowed_cidrs` in `terraform\terraform.tfvars`.)*
 - **Zero Container Outbound Egress, DNS & Lateral Isolation:** Runtime containers live on a dedicated `172.28.0.0/24` bridge (`enable_icc=false`, blocking inter-container traffic) where `DOCKER-USER` and `INPUT` block all non-`ESTABLISHED` outbound, lateral, host-service, and DNS/metadata traffic (`169.254.169.254`). Even a theoretical 0-day RCE in UT2004 cannot open a reverse shell, exfiltrate over DNS, or pivot to Nginx/host services.
-- **Ephemeral Capability-Gated `.uz2` Redirect & Flood Protection:** `.uz2` downloads are served under a fresh per-boot 128-bit (32-hex) capability path (`http://<host>:8081/<token>/`) handed only to clients that already authenticated with `GamePassword` on `7777/udp`, with direct server-disk `Engine.ChannelDownload` disabled (`DownloadManagers=IpDrv.HTTPDownload` only). `iptables` `hashlimit` caps pre-`ESTABLISHED` UDP query traffic (`7778/udp` at `10/sec` burst `20`) and `NEW` game handshakes (`7777/udp` at `5/sec` burst `15`) per IP; Nginx enforces `GET`/`HEAD`-only, Slowloris timeouts, `10` concurrent connections per IP server-wide, and `20r/s` (burst `30`); UT2004 enforces `LoginDelaySeconds=5`, `MaxConnPerIPPerMinute=8`, and `AllowPlayerPortUnreach=False`.
+- **Ephemeral Capability-Gated `.uz2` Redirect & Flood Protection:** `.uz2` downloads are served under a fresh per-boot 128-bit (32-hex) capability path (`http://<host>:8081/<token>/`) handed only to clients that already authenticated with `GamePassword` on `7777/udp`, with direct server-disk `Engine.ChannelDownload` disabled (`DownloadManagers=IpDrv.HTTPDownload` only). `iptables` `hashlimit` caps all UDP query traffic (`7778/udp` at `10/sec` burst `20`) and `NEW` game handshakes (`7777/udp` at `5/sec` burst `15`) per IP; Nginx enforces `GET`/`HEAD`-only, `disable_symlinks on;`, Slowloris timeouts, `10` concurrent connections per IP server-wide, and `20r/s` (burst `30`); UT2004 enforces `LoginDelaySeconds=5`, `MaxConnPerIPPerMinute=8`, and `AllowPlayerPortUnreach=False`.
 - **GCP Firewall:** Only `UDP 7777-7778` (game/query) and `TCP 8081` (token-gated read-only `.uz2` redirect) are reachable externally. SSH (`TCP 22`) is restricted exclusively to Google IAP (`35.235.240.0/20`).
-- **GCP Secret Manager, Least-Privilege IAM & Metadata Isolation:** `server.env` and `dns.env` are stored in **GCP Secret Manager** (never in GCE `startup-script` instance metadata). The VM Service Account only has `roles/storage.objectViewer` on the single private assets bucket plus `roles/secretmanager.secretAccessor` scoped strictly to its two secrets, and `DOCKER-USER` drops all container traffic to `169.254.169.254`.
-- **Init/Runtime Container Split, Unprivileged Compression & Clean Crash Recovery:** Multi-stage `Dockerfile` enforces fail-closed SHA-256 verification of the OldUnreal patch and runs patch overlay, unprivileged (`UID 1000`) `.uz2` compression, and clean `Default.ini` merging in a one-shot `ut2004-init` container. The long-running `ut2004-server` image removes `curl`, `jq`, `bzip2`, and `python3`, runs as `UID 1000` (`/usr/sbin/nologin`) with `read_only: true` rootfs, read-only game assets (`/ut2004:ro`), sticky-locked `0:0` `System` binaries/packages, `noexec,nosuid,nodev` `tmpfs`, `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/RAM/PID limits, and **no mount access to `/redirect`**. A systemd `ut2004-guardian.service` ensures any runtime `ucc-bin` exit forces `ut2004-init` to wipe `runtime-system` and regenerate `UT2004.ini` before `ut2004-server` starts again.
+- **GCP Secret Manager, Least-Privilege IAM & Metadata Isolation:** `server.env` and `dns.env` are stored in **GCP Secret Manager** (never in GCE `startup-script` instance metadata). The VM Service Account only has `roles/storage.objectViewer` on the single private assets bucket plus `roles/secretmanager.secretAccessor` scoped strictly to its two secrets (and a scoped custom Cloud DNS record-updater role only when `dns_provider = "cloud_dns"`), and `DOCKER-USER` drops all container traffic to `169.254.169.254`.
+- **Init/Runtime Container Split, Digest-Pinned Images, Isolated Compression & Clean Crash Recovery:** Multi-stage `Dockerfile` pins `debian:bookworm-slim` (and `nginx-unprivileged`) by SHA-256 digest, runs `apt-get upgrade -y` with a 7-day container security refresh (`--pull --no-cache`), enforces fail-closed SHA-256 verification of the OldUnreal patch (pinned via `oldunreal_patch_sha256` or fetched from GitHub Releases API `.digest`), blocks core `.u` package/asset shadowing, and runs unprivileged (`UID 1000`) `.uz2` compression against a disposable scratch `System` directory (with `O_NOFOLLOW` symlink checks and `0700` `REDIRECT_DIR`) followed by a full wipe of `runtime-system` before installing validated mods and clean `Default.ini` merging. The long-running `ut2004-server` image removes `curl`, `jq`, `bzip2`, and `python3`, runs as `UID 1000` (`/usr/sbin/nologin`, reserved on the host) with `read_only: true` rootfs, read-only game assets (`/ut2004:ro`), sticky-locked `0:0` `System` binaries/packages, `noexec,nosuid,nodev` `tmpfs` (including a bounded `64m` `/ut2004/Logs`), `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/RAM/PID limits, and **no mount access to `/redirect`**. A systemd `ut2004-guardian.service` ensures any runtime `ucc-bin` exit forces `ut2004-init` to wipe `runtime-system` and regenerate `UT2004.ini` before `ut2004-server` starts again.
 - **OS Hardening:** Debian 12 Shielded VM (Secure Boot, vTPM, Integrity Monitoring), OS Login enabled, `block-project-ssh-keys` & `serial-port-enable=FALSE` enforced, kernel network `sysctl` hardening applied, and `unattended-upgrades` enabled.
 - **Voice Chat Disabled:** `bEnableVoiceChat=False` removes legacy voice attack surface (use Discord or similar).
 
@@ -115,7 +115,7 @@ So your friends can bookmark one permanent address instead of getting a new IP e
   dns_hostname           = "ut2004.example.com"
   cloud_dns_managed_zone = "your-zone-name"
   ```
-  Terraform automatically enables `dns.googleapis.com` and grants the VM service account DNS record update access.
+  Terraform automatically enables `dns.googleapis.com` and grants the VM service account a scoped custom DNS record-updater role (no zone-delete or IAM permissions). For minimum blast radius, prefer a dedicated delegated subzone (e.g., `ut.example.com`) rather than your root apex zone.
 
 ### 2. Provision the GCP Infrastructure
 ```powershell
@@ -214,13 +214,13 @@ At the end of every match, the built-in **MapVote** window opens automatically.
 - InstaGib CTF (`iCTF`)
 
 **Auto-enabled mod-powered modes (upload once, auto-downloaded to friends):**
-- **Team Arena Master (`TAM`) & Freon / Freeze Tag (`FRN`)** — automatically added to MapVote when any `3SPN*.u` package (e.g., `3SPN_v3.141` / `3SPNv3141.u`) is uploaded via `.\scripts\upload-mod.ps1`.
+- **Team Arena Master (`TAM`), ArenaMaster (`AM`), & Freon / Freeze Tag (`Freon`)** — automatically added to MapVote when any `3SPN*.u` package (e.g., `3SPN_v3.141` / `3SPNv3141.u`) is uploaded via `.\scripts\upload-mod.ps1`.
 - **UTComp (`UTCompv17a`) & Smarter Bots (`SmarterBots`)** — automatically enabled as mutators when uploaded (controlled by `auto_enable_mods = true`).
 
 ---
 
 ## Adding Recommended Mods (Auto-Downloaded by Clients)
-Install the three recommended mods (SHA-1 verified from [Unreal Archive](https://unrealarchive.org)) in one command:
+Install the three recommended mods (SHA-256 & SHA-1 verified from [Unreal Archive](https://unrealarchive.org)) in one command:
 ```powershell
 .\scripts\install-recommended-mods.ps1
 ```
@@ -237,9 +237,9 @@ To add any *other* mutator at server startup, set `extra_mutators` in `terraform
 1. Syncs `gs://<bucket>/mods/` into the VM
 2. Compresses `.ut2`, `.u`, `.utx`, `.usx`, `.uax`, `.ukx` into `.uz2` for fast HTTP redirect downloads
 3. Registers custom `.u` files under `ServerPackages` in `UT2004.ini`
-4. Adds `TAM`/`FRN` to MapVote (if `3SPN*.u` is present) and enables `UTComp`/`SmarterBots` mutators (if `auto_enable_mods = true`)
+4. Adds `TAM`/`AM`/`Freon` to MapVote (if `3SPN*.u` is present) and enables `UTComp`/`SmarterBots` mutators (if `auto_enable_mods = true`)
 
-> If a `.u` package is server-only and should **not** be sent to clients, place an empty `<PackageName>.noserverpackage` file beside it before uploading.
+> If a `.u` package is server-only and should **not** be sent to clients, place an empty `<PackageName>.noserverpackage` file beside it before uploading (this both excludes it from `ServerPackages` and suppresses `.uz2` HTTP redirect generation).
 
 ---
 

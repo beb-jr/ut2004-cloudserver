@@ -29,8 +29,18 @@ if ([string]::IsNullOrWhiteSpace($BucketName)) {
 }
 
 $resolvedModPath = (Resolve-Path -LiteralPath $ModPath).Path
-$allowedExts = @(".ut2", ".u", ".utx", ".usx", ".uax", ".ukx", ".int", ".ucl", ".ini")
+$allowedExts = @(".ut2", ".u", ".utx", ".usx", ".uax", ".ukx", ".int", ".ucl", ".ini", ".noserverpackage")
 $reservedInis = @("ut2004.ini", "default.ini", "user.ini", "defuser.ini")
+$reservedPackages = @(
+    "assaultbp.u", "bonuspack.u", "core.u", "editor.u", "engine.u", "fire.u",
+    "gameplay.u", "gui2k4.u", "ipdrv.u", "onslaught.u", "onslaughtbp.u",
+    "onslaughtfull.u", "skaarjpack.u", "skaarjpack_rc.u", "streamlinefx.u",
+    "unrealed.u", "unrealgame.u", "ut2k4assault.u", "ut2k4assaultfull.u",
+    "utclassic.u", "utv2004c.u", "utv2004s.u", "uweb.u", "vehicles.u",
+    "xadmin.u", "xeffects.u", "xgame.u", "xgame_rc.u", "xinterface.u",
+    "xpickups.u", "xpickups_rc.u", "xvoting.u", "xweapons.u", "xweapons_rc.u",
+    "xwebadmin.u"
+)
 
 $files = @()
 if (Test-Path -LiteralPath $resolvedModPath -PathType Leaf) {
@@ -40,6 +50,9 @@ if (Test-Path -LiteralPath $resolvedModPath -PathType Leaf) {
         $nameLower = $item.Name.ToLowerInvariant()
         if ($reservedInis -contains $nameLower) {
             Write-Warning "Skipping reserved core INI file: $($item.Name)"
+        }
+        elseif ($reservedPackages -contains $nameLower) {
+            Write-Warning "Skipping reserved core engine package: $($item.Name)"
         }
         elseif ($allowedExts -contains $ext) {
             $files += $item
@@ -55,6 +68,10 @@ elseif (Test-Path -LiteralPath $resolvedModPath -PathType Container) {
         $nameLower = $_.Name.ToLowerInvariant()
         if ($reservedInis -contains $nameLower) {
             Write-Warning "Skipping reserved core INI file inside mod folder: $($_.FullName)"
+            return $false
+        }
+        if ($reservedPackages -contains $nameLower) {
+            Write-Warning "Skipping reserved core engine package inside mod folder: $($_.FullName)"
             return $false
         }
         return ($allowedExts -contains $ext)

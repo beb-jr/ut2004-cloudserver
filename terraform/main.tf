@@ -146,11 +146,30 @@ resource "google_project_service" "dns" {
   disable_on_destroy = false
 }
 
+resource "google_project_iam_custom_role" "ut2004_dns_updater" {
+  count       = var.dns_provider == "cloud_dns" ? 1 : 0
+  role_id     = replace("${var.instance_name}_dns_updater", "-", "_")
+  title       = "UT2004 Cloud DNS Record Updater"
+  description = "Least-privilege role allowing the UT2004 VM to update DNS records without deleting zones or modifying IAM."
+  permissions = [
+    "dns.managedZones.get",
+    "dns.resourceRecordSets.get",
+    "dns.resourceRecordSets.list",
+    "dns.resourceRecordSets.create",
+    "dns.resourceRecordSets.update",
+    "dns.changes.create",
+    "dns.changes.get",
+    "dns.changes.list",
+  ]
+
+  depends_on = [google_project_service.dns]
+}
+
 resource "google_dns_managed_zone_iam_member" "vm_dns_admin" {
   count        = var.dns_provider == "cloud_dns" ? 1 : 0
   project      = var.project_id
   managed_zone = var.cloud_dns_managed_zone
-  role         = "roles/dns.admin"
+  role         = google_project_iam_custom_role.ut2004_dns_updater[0].id
   member       = "serviceAccount:${google_service_account.ut2004_vm.email}"
 
   depends_on = [google_project_service.dns]

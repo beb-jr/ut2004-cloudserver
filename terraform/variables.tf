@@ -71,6 +71,11 @@ variable "webadmin_username" {
   description = "Username displayed for server administration (UT2004 WebAdmin authenticates primarily with AdminPassword)."
   type        = string
   default     = "admin"
+
+  validation {
+    condition     = length(trimspace(var.webadmin_username)) > 0 && !can(regex("[\\r\\n$'\"\\\\#]", var.webadmin_username))
+    error_message = "webadmin_username must not be empty or contain newlines, $, quotes, backslashes, or #."
+  }
 }
 
 variable "webadmin_password" {
@@ -89,18 +94,33 @@ variable "server_name" {
   description = "Display name of the UT2004 server."
   type        = string
   default     = "UT2004 Friends Server"
+
+  validation {
+    condition     = length(trimspace(var.server_name)) > 0 && !can(regex("[\\r\\n$'\"\\\\#]", var.server_name))
+    error_message = "server_name must not be empty or contain newlines, $, quotes, backslashes, or #."
+  }
 }
 
 variable "min_players" {
   description = "Minimum total players (bots automatically fill slots until friends join)."
   type        = number
   default     = 10
+
+  validation {
+    condition     = floor(var.min_players) == var.min_players && var.min_players >= 0 && var.min_players <= 32
+    error_message = "min_players must be an integer between 0 and 32."
+  }
 }
 
 variable "max_players" {
   description = "Maximum player slots supported by the server."
   type        = number
   default     = 16
+
+  validation {
+    condition     = floor(var.max_players) == var.max_players && var.max_players >= 1 && var.max_players <= 32
+    error_message = "max_players must be an integer between 1 and 32."
+  }
 }
 
 variable "bot_difficulty" {
@@ -118,6 +138,11 @@ variable "redirect_port" {
   description = "Public TCP port for the read-only .uz2 HTTP fast-download redirect server."
   type        = number
   default     = 8081
+
+  validation {
+    condition     = floor(var.redirect_port) == var.redirect_port && var.redirect_port >= 1024 && var.redirect_port <= 65535 && var.redirect_port != 8080
+    error_message = "redirect_port must be an integer between 1024 and 65535 and must not be 8080 (reserved for WebAdmin)."
+  }
 }
 
 variable "allowed_client_cidrs" {
@@ -142,6 +167,11 @@ variable "oldunreal_patch_url" {
   description = "Optional pinned download URL for the OldUnreal UT2004 Linux amd64 .tar.bz2 patch. Leave empty to auto-resolve latest release."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.oldunreal_patch_url == "" || can(regex("^https://[^\\s$'\"\\\\#]+$", var.oldunreal_patch_url))
+    error_message = "oldunreal_patch_url must be empty or a valid single-line https:// URL without $, quotes, backslashes, or #."
+  }
 }
 
 variable "oldunreal_patch_sha256" {
@@ -159,18 +189,33 @@ variable "start_map" {
   description = "Initial map loaded when the server boots (players can switch via MapVote or WebAdmin)."
   type        = string
   default     = "CTF-FaceClassic"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9._-]+$", var.start_map))
+    error_message = "start_map must contain only letters, digits, dots, underscores, or hyphens."
+  }
 }
 
 variable "start_gametype" {
   description = "Initial game mode class loaded when the server boots."
   type        = string
   default     = "XGame.xCTFGame"
+
+  validation {
+    condition     = can(regex("^[A-Za-z0-9_]+\\.[A-Za-z0-9_]+$", var.start_gametype))
+    error_message = "start_gametype must be in Package.Class format."
+  }
 }
 
 variable "extra_mutators" {
   description = "Optional comma-separated mutator classes to load at startup (default: QuadJump and LowGrav; set to \"\" to disable)."
   type        = string
   default     = "XGame.MutQuadJump,UnrealGame.MutLowGrav"
+
+  validation {
+    condition     = var.extra_mutators == "" || can(regex("^[A-Za-z0-9_]+\\.[A-Za-z0-9_]+(,[A-Za-z0-9_]+\\.[A-Za-z0-9_]+)*$", var.extra_mutators))
+    error_message = "extra_mutators must be empty or a comma-separated list of Package.MutatorClass entries."
+  }
 }
 
 variable "auto_enable_mods" {
@@ -194,18 +239,33 @@ variable "dns_hostname" {
   description = "Consistent hostname pointing to the VM (auto-derived for Porkbun if left empty)."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.dns_hostname == "" || can(regex("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$", var.dns_hostname))
+    error_message = "dns_hostname must be empty or a valid DNS hostname."
+  }
 }
 
 variable "porkbun_domain" {
   description = "Root domain managed at Porkbun with API Access enabled (e.g., 'example.com')."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.porkbun_domain == "" || can(regex("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$", var.porkbun_domain))
+    error_message = "porkbun_domain must be empty or a valid DNS domain name."
+  }
 }
 
 variable "porkbun_subdomain" {
   description = "Subdomain under porkbun_domain (e.g., 'ut2004' for ut2004.example.com). Leave empty for root apex."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.porkbun_subdomain == "" || can(regex("^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$", var.porkbun_subdomain))
+    error_message = "porkbun_subdomain must be empty or a valid DNS subdomain label."
+  }
 }
 
 variable "porkbun_api_key" {
@@ -213,6 +273,11 @@ variable "porkbun_api_key" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = !can(regex("[\\r\\n$'\"\\\\#\\s]", var.porkbun_api_key))
+    error_message = "porkbun_api_key must not contain whitespace, newlines, $, quotes, backslashes, or #."
+  }
 }
 
 variable "porkbun_secret_api_key" {
@@ -220,6 +285,11 @@ variable "porkbun_secret_api_key" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = !can(regex("[\\r\\n$'\"\\\\#\\s]", var.porkbun_secret_api_key))
+    error_message = "porkbun_secret_api_key must not contain whitespace, newlines, $, quotes, backslashes, or #."
+  }
 }
 
 variable "duckdns_token" {
@@ -227,10 +297,20 @@ variable "duckdns_token" {
   type        = string
   sensitive   = true
   default     = ""
+
+  validation {
+    condition     = !can(regex("[\\r\\n$'\"\\\\#\\s]", var.duckdns_token))
+    error_message = "duckdns_token must not contain whitespace, newlines, $, quotes, backslashes, or #."
+  }
 }
 
 variable "cloud_dns_managed_zone" {
   description = "GCP Cloud DNS managed zone name (only required when dns_provider = 'cloud_dns')."
   type        = string
   default     = ""
+
+  validation {
+    condition     = var.cloud_dns_managed_zone == "" || can(regex("^[a-z][a-z0-9-]{0,62}$", var.cloud_dns_managed_zone))
+    error_message = "cloud_dns_managed_zone must be empty or a valid GCP Cloud DNS managed zone name."
+  }
 }

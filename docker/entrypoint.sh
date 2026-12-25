@@ -3,11 +3,11 @@ set -euo pipefail
 
 UT_DIR="/ut2004"
 RUNTIME_SYS_DIR="/ut2004-runtime-system"
-LOGS_DIR="/ut2004-logs"
 PATCH_DIR="/opt/oldunreal-patch"
 MODS_DIR="/ut2004-mods"
 REDIRECT_ROOT="/redirect"
 CONFIG_TMPL="/config/ut2004-overrides.ini.tmpl"
+MOD_ASSETS_MANIFEST="${UT_DIR}/.installed-mod-assets"
 
 # 1. Verify base UT2004 game assets have been uploaded and extracted
 if [ ! -d "${UT_DIR}/Maps" ] || [ ! -d "${UT_DIR}/System" ]; then
@@ -28,7 +28,24 @@ if ! printf '%s' "${REDIRECT_TOKEN}" | grep -Eq '^[a-f0-9]{16,32}$'; then
 fi
 REDIRECT_DIR="${REDIRECT_ROOT}/${REDIRECT_TOKEN}"
 
-# 2. Overlay OldUnreal v3374+ Linux 64-bit patch binaries onto base assets
+# 2. Remove previously mod-installed non-System assets before overlaying OldUnreal patch
+if [ -f "${MOD_ASSETS_MANIFEST}" ] && [ ! -L "${MOD_ASSETS_MANIFEST}" ]; then
+  echo "Cleaning previously installed mod assets from ${UT_DIR}..."
+  while IFS= read -r rel_path || [ -n "${rel_path}" ]; do
+    if printf '%s' "${rel_path}" | grep -Eq '^(Maps|Textures|StaticMeshes|Sounds|Animations)/[^/]+$'; then
+      old_asset="${UT_DIR}/${rel_path}"
+      if [ -f "${old_asset}" ] && [ ! -L "${old_asset}" ]; then
+        rm -f "${old_asset}"
+      fi
+    fi
+  done < "${MOD_ASSETS_MANIFEST}"
+fi
+rm -f "${MOD_ASSETS_MANIFEST}"
+: > "${MOD_ASSETS_MANIFEST}"
+chown 0:0 "${MOD_ASSETS_MANIFEST}"
+chmod 0600 "${MOD_ASSETS_MANIFEST}"
+
+# Overlay OldUnreal v3374+ Linux 64-bit patch binaries onto base assets
 echo "Applying OldUnreal Linux patch overlay..."
 cp -af "${PATCH_DIR}/." "${UT_DIR}/"
 
@@ -41,21 +58,26 @@ mkdir -p \
   "${UT_DIR}/Animations" \
   "${UT_DIR}/Logs" \
   "${RUNTIME_SYS_DIR}" \
-  "${LOGS_DIR}" \
   "${REDIRECT_DIR}"
 
-# Migrate any existing .uz2 cache into the active token path and prune stale token dirs
+# Migrate any existing regular .uz2 cache files into the active token path and prune stale token dirs
 while IFS= read -r -d '' old_uz2; do
   mv -f "${old_uz2}" "${REDIRECT_DIR}/$(basename "${old_uz2}")"
-done < <(find "${REDIRECT_ROOT}" -maxdepth 2 -type f -name '*.uz2' ! -path "${REDIRECT_DIR}/*" -print0)
+done < <(find "${REDIRECT_ROOT}" -maxdepth 2 -type f ! -type l -name '*.uz2' ! -path "${REDIRECT_DIR}/*" -print0)
 find "${REDIRECT_ROOT}" -mindepth 1 -maxdepth 1 -type d ! -path "${REDIRECT_DIR}" -exec rm -rf {} +
 
-# 3. Rebuild clean runtime System directory on every boot (eliminates cross-boot persistence)
-echo "Preparing clean ephemeral runtime System directory..."
+# Keep active REDIRECT_DIR inaccessible to UID 1000 while running .uz2 compression
+chown 0:0 "${REDIRECT_ROOT}"
+chmod 0755 "${REDIRECT_ROOT}"
+chown -R 0:0 "${REDIRECT_DIR}"
+chmod 0700 "${REDIRECT_DIR}"
+
+# 3. Prepare disposable scratch runtime System directory for unprivileged .uz2 compression
+echo "Preparing scratch runtime System directory for unprivileged compression..."
 find "${RUNTIME_SYS_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
 cp -af "${UT_DIR}/System/." "${RUNTIME_SYS_DIR}/"
 
-echo "Locking ownership and permissions on game and runtime System directories..."
+echo "Locking ownership and permissions on game and scratch System directories..."
 chown -R 0:0 "${UT_DIR}" "${RUNTIME_SYS_DIR}"
 chmod -R u+rwX,go+rX,go-w "${UT_DIR}" "${RUNTIME_SYS_DIR}"
 chown 0:1000 "${RUNTIME_SYS_DIR}"
@@ -85,16 +107,21 @@ if [ -x "${RUNTIME_SYS_DIR}/$(basename "${UCC_BIN}")" ]; then
   COMPRESS_UCC_BIN="${RUNTIME_SYS_DIR}/$(basename "${UCC_BIN}")"
 fi
 
-# 4. Install drop-in custom mods from /ut2004-mods and auto-compress .uz2 files as unprivileged UID 1000
-PKG_LIST="/tmp/custom-server-packages.txt"
-: > "${PKG_LIST}"
-chown 0:0 "${REDIRECT_ROOT}"
-chmod 0755 "${REDIRECT_ROOT}"
+# 4. Pass 1: install non-System drop-in mods (collision-checked) and compress .uz2 files as UID 1000.
+#    REDIRECT_DIR stays 0700 root:root and RUNTIME_SYS_DIR is wiped clean right after this pass.
+ACTIVE_UZ2_LIST="/tmp/active-uz2-files.txt"
+: > "${ACTIVE_UZ2_LIST}"
 COMPRESS_WORK="${REDIRECT_ROOT}/.compress-work"
 rm -rf "${COMPRESS_WORK}"
 mkdir -p "${COMPRESS_WORK}"
 chown 1000:1000 "${COMPRESS_WORK}"
 chmod 0700 "${COMPRESS_WORK}"
+
+has_noserverpackage() {
+  local mod_file="$1"
+  local base_no_ext="$2"
+  find "$(dirname "${mod_file}")" -maxdepth 1 -type f -iname "${base_no_ext}.noserverpackage" -print -quit | grep -q .
+}
 
 compress_if_needed() {
   local src_file="$1"
@@ -103,7 +130,7 @@ compress_if_needed() {
   local target_uz2="${REDIRECT_DIR}/${filename}.uz2"
   local work_file="${COMPRESS_WORK}/${filename}"
 
-  if [ -f "${target_uz2}" ] && [ ! "${src_file}" -nt "${target_uz2}" ]; then
+  if [ -f "${target_uz2}" ] && [ ! -L "${target_uz2}" ] && [ ! "${src_file}" -nt "${target_uz2}" ]; then
     return 0
   fi
 
@@ -113,12 +140,17 @@ compress_if_needed() {
   chown 1000:1000 "${work_file}"
   chmod 0644 "${work_file}"
 
-  python3 - "${RUNTIME_SYS_DIR}" "${COMPRESS_UCC_BIN}" "${work_file}" <<'PYEOF'
+  python3 - "${RUNTIME_SYS_DIR}" "${COMPRESS_UCC_BIN}" "${work_file}" "${REDIRECT_DIR}" "${filename}" <<'PYEOF'
 import os
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 
-work_dir, ucc_bin, target = sys.argv[1], sys.argv[2], sys.argv[3]
+work_dir, ucc_bin, work_file, redirect_dir, filename = sys.argv[1:6]
+target_uz2 = os.path.join(redirect_dir, f"{filename}.uz2")
+candidates = [f"{work_file}.uz2", os.path.join(work_dir, f"{filename}.uz2")]
 
 def drop_privs():
     os.setgroups([])
@@ -126,26 +158,135 @@ def drop_privs():
     os.setuid(1000)
 
 subprocess.run(
-    [ucc_bin, "compress", target, "-nohomedir"],
+    [ucc_bin, "compress", work_file, "-nohomedir"],
     cwd=work_dir,
     preexec_fn=drop_privs,
     check=True,
 )
-PYEOF
 
-  if [ -f "${work_file}.uz2" ]; then
-    mv -f "${work_file}.uz2" "${target_uz2}"
-    chown 0:0 "${target_uz2}"
-    chmod 0644 "${target_uz2}"
-  elif [ -f "${RUNTIME_SYS_DIR}/${filename}.uz2" ]; then
-    mv -f "${RUNTIME_SYS_DIR}/${filename}.uz2" "${target_uz2}"
-    chown 0:0 "${target_uz2}"
-    chmod 0644 "${target_uz2}"
-  else
-    echo "WARNING: Expected compressed file for ${filename} was not produced." >&2
-  fi
-  rm -f "${work_file}" "${RUNTIME_SYS_DIR}/ucc.log"
+copied = False
+for cand in candidates:
+    try:
+        fd = os.open(cand, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        continue
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            print(f"WARNING: Rejecting non-regular or hard-linked compression output: {cand}", file=sys.stderr)
+            continue
+        out_fd, tmp_path = tempfile.mkstemp(prefix=".uz2-", dir=redirect_dir)
+        try:
+            os.fchown(out_fd, 0, 0)
+            os.fchmod(out_fd, 0o644)
+            with os.fdopen(fd, "rb") as src, os.fdopen(out_fd, "wb") as dst:
+                fd = -1
+                out_fd = -1
+                shutil.copyfileobj(src, dst)
+            os.replace(tmp_path, target_uz2)
+            copied = True
+            break
+        except Exception:
+            if out_fd >= 0:
+                os.close(out_fd)
+            if os.path.exists(tmp_path):
+                os.unlink(tmp_path)
+            raise
+    finally:
+        if fd >= 0:
+            os.close(fd)
+
+if not copied:
+    print(f"WARNING: Expected regular compressed file for {filename} was not produced.", file=sys.stderr)
+
+for p in [work_file, *candidates, os.path.join(work_dir, "ucc.log")]:
+    try:
+        os.unlink(p)
+    except FileNotFoundError:
+        pass
+PYEOF
 }
+
+if [ -d "${MODS_DIR}" ]; then
+  while IFS= read -r -d '' mod_file; do
+    filename="$(basename "${mod_file}")"
+    ext="${filename##*.}"
+    ext_lower="$(printf '%s' "${ext}" | tr '[:upper:]' '[:lower:]')"
+    base_no_ext="${filename%.*}"
+    asset_subdir=""
+
+    case "${ext_lower}" in
+      ut2) asset_subdir="Maps" ;;
+      utx) asset_subdir="Textures" ;;
+      usx) asset_subdir="StaticMeshes" ;;
+      uax) asset_subdir="Sounds" ;;
+      ukx) asset_subdir="Animations" ;;
+      u)
+        if find "${UT_DIR}/System" -maxdepth 1 -type f -iname "${filename}" -print -quit | grep -q .; then
+          echo "WARNING: Skipping mod package colliding with core/stock System package: ${filename}" >&2
+          continue
+        fi
+        if has_noserverpackage "${mod_file}" "${base_no_ext}"; then
+          echo "Server-only .u package detected (${base_no_ext}.noserverpackage); skipping .uz2 redirect compression for ${filename}."
+        else
+          compress_if_needed "${mod_file}"
+          printf '%s.uz2\n' "${filename}" >> "${ACTIVE_UZ2_LIST}"
+        fi
+        ;;
+      int|ucl|ini|noserverpackage|txt|md)
+        ;;
+      *)
+        echo "Skipping unrecognized mod file: ${mod_file}"
+        ;;
+    esac
+
+    if [ -n "${asset_subdir}" ]; then
+      rel_dest="${asset_subdir}/${filename}"
+      if find "${UT_DIR}/${asset_subdir}" -maxdepth 1 -type f -iname "${filename}" -print -quit | grep -q .; then
+        echo "WARNING: Skipping mod asset colliding with stock/patch asset: ${rel_dest}" >&2
+        continue
+      fi
+      dest="${UT_DIR}/${rel_dest}"
+      cp -pf "${mod_file}" "${dest}"
+      chown 0:0 "${dest}"
+      chmod 0644 "${dest}"
+      printf '%s\n' "${rel_dest}" >> "${MOD_ASSETS_MANIFEST}"
+      compress_if_needed "${dest}"
+      printf '%s.uz2\n' "${filename}" >> "${ACTIVE_UZ2_LIST}"
+    fi
+  done < <(find "${MODS_DIR}" -type f -print0 | sort -z)
+fi
+rm -rf "${COMPRESS_WORK}"
+
+# Prune stale .uz2 redirect files no longer backed by active mods
+python3 - "${REDIRECT_DIR}" "${ACTIVE_UZ2_LIST}" <<'PYEOF'
+import os
+import sys
+
+redirect_dir, active_list_path = sys.argv[1], sys.argv[2]
+with open(active_list_path, "r", encoding="utf-8") as f:
+    active = {line.strip() for line in f if line.strip()}
+
+for entry in os.listdir(redirect_dir):
+    full_path = os.path.join(redirect_dir, entry)
+    if entry not in active:
+        if os.path.isfile(full_path) or os.path.islink(full_path):
+            os.unlink(full_path)
+            print(f"Pruned stale redirect file: {entry}")
+PYEOF
+rm -f "${ACTIVE_UZ2_LIST}"
+
+# Wipe scratch RUNTIME_SYS_DIR completely after UID 1000 compression to eliminate any
+# tampering, dropped files, or planted symlinks before installing verified System mods.
+echo "Wiping scratch System directory and rebuilding clean root-owned runtime System..."
+find "${RUNTIME_SYS_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
+cp -af "${UT_DIR}/System/." "${RUNTIME_SYS_DIR}/"
+chown -R 0:0 "${RUNTIME_SYS_DIR}"
+chmod -R u+rwX,go+rX,go-w "${RUNTIME_SYS_DIR}"
+
+# Pass 2: install validated System mod files from read-only /ut2004-mods into clean root-owned RUNTIME_SYS_DIR
+PKG_LIST="/tmp/custom-server-packages.txt"
+: > "${PKG_LIST}"
 
 if [ -d "${MODS_DIR}" ]; then
   while IFS= read -r -d '' mod_file; do
@@ -156,21 +297,26 @@ if [ -d "${MODS_DIR}" ]; then
     base_no_ext="${filename%.*}"
 
     case "${ext_lower}" in
-      ut2)
-        dest="${UT_DIR}/Maps/${filename}"
-        cp -pf "${mod_file}" "${dest}"
-        compress_if_needed "${dest}"
-        ;;
       u)
+        if find "${UT_DIR}/System" -maxdepth 1 -type f -iname "${filename}" -print -quit | grep -q .; then
+          continue
+        fi
         dest="${RUNTIME_SYS_DIR}/${filename}"
         cp -pf "${mod_file}" "${dest}"
-        if [ ! -f "${mod_file%.*}.noserverpackage" ]; then
+        chown 0:0 "${dest}"
+        chmod 0644 "${dest}"
+        if has_noserverpackage "${mod_file}" "${base_no_ext}"; then
+          echo "Skipping ServerPackages registration for server-only package: ${base_no_ext}"
+        elif printf '%s' "${base_no_ext}" | grep -Eq '^[A-Za-z0-9_-]+$'; then
           echo "${base_no_ext}" >> "${PKG_LIST}"
+        else
+          echo "WARNING: Skipping invalid ServerPackage name: ${base_no_ext}" >&2
         fi
-        compress_if_needed "${dest}"
         ;;
       int|ucl)
         cp -pf "${mod_file}" "${RUNTIME_SYS_DIR}/${filename}"
+        chown 0:0 "${RUNTIME_SYS_DIR}/${filename}"
+        chmod 0644 "${RUNTIME_SYS_DIR}/${filename}"
         ;;
       ini)
         case "${filename_lc}" in
@@ -179,44 +325,21 @@ if [ -d "${MODS_DIR}" ]; then
             ;;
           *)
             cp -pf "${mod_file}" "${RUNTIME_SYS_DIR}/${filename}"
+            chown 0:0 "${RUNTIME_SYS_DIR}/${filename}"
+            chmod 0644 "${RUNTIME_SYS_DIR}/${filename}"
             ;;
         esac
-        ;;
-      utx)
-        dest="${UT_DIR}/Textures/${filename}"
-        cp -pf "${mod_file}" "${dest}"
-        compress_if_needed "${dest}"
-        ;;
-      usx)
-        dest="${UT_DIR}/StaticMeshes/${filename}"
-        cp -pf "${mod_file}" "${dest}"
-        compress_if_needed "${dest}"
-        ;;
-      uax)
-        dest="${UT_DIR}/Sounds/${filename}"
-        cp -pf "${mod_file}" "${dest}"
-        compress_if_needed "${dest}"
-        ;;
-      ukx)
-        dest="${UT_DIR}/Animations/${filename}"
-        cp -pf "${mod_file}" "${dest}"
-        compress_if_needed "${dest}"
-        ;;
-      noserverpackage|txt|md)
-        ;;
-      *)
-        echo "Skipping unrecognized mod file: ${mod_file}"
         ;;
     esac
   done < <(find "${MODS_DIR}" -type f -print0 | sort -z)
 fi
-rm -rf "${COMPRESS_WORK}" "${RUNTIME_SYS_DIR}/ucc.log"
 
 # 5. Render UT2004 overrides INI safely via Python (handles special characters)
 RENDERED_OVERRIDES="/tmp/ut2004-overrides.ini"
 export CONFIG_TMPL RENDERED_OVERRIDES
 python3 - <<'PYEOF'
 import os
+import re
 
 tmpl_path = os.environ["CONFIG_TMPL"]
 out_path = os.environ["RENDERED_OVERRIDES"]
@@ -245,7 +368,11 @@ if not replacements["__ADMIN_PASS__"]:
     raise SystemExit("ERROR: WEBADMIN_PASSWORD environment variable must not be empty.")
 
 for token, value in replacements.items():
-    content = content.replace(token, value)
+    if "\r" in value or "\n" in value:
+        raise SystemExit(f"ERROR: Value for {token} must not contain newlines.")
+
+pattern = re.compile("|".join(re.escape(k) for k in replacements))
+content = pattern.sub(lambda m: replacements[m.group(0)], content)
 
 with open(out_path, "w", encoding="utf-8", newline="\n") as f:
     f.write(content)
@@ -257,12 +384,13 @@ MAX_PLAYERS="${MAX_PLAYERS:-16}"
 AUTO_ENABLE_MODS="${AUTO_ENABLE_MODS:-true}"
 EFFECTIVE_MUTATORS="${EXTRA_MUTATORS:-}"
 
-SPN_FILE="$(find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f -iname '3spn*.u' | sort | head -n1 || true)"
+SPN_FILE="$(find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f ! -type l -iname '3spn*.u' | sort | head -n1 || true)"
 if [ -n "${SPN_FILE}" ]; then
   SPN_PKG="$(basename "${SPN_FILE}" .u)"
   SPN_PKG="${SPN_PKG%.U}"
-  echo "Detected 3SPN package (${SPN_PKG}); adding Team ArenaMaster, ArenaMaster, and Freon to MapVote."
-  cat >> "${RENDERED_OVERRIDES}" <<EOF
+  if printf '%s' "${SPN_PKG}" | grep -Eq '^[A-Za-z0-9_-]+$'; then
+    echo "Detected 3SPN package (${SPN_PKG}); adding Team ArenaMaster, ArenaMaster, and Freon to MapVote."
+    cat >> "${RENDERED_OVERRIDES}" <<EOF
 GameConfig=(GameClass="${SPN_PKG}.TeamArenaMaster",Prefix="DM",Acronym="TAM",GameName="Team ArenaMaster v3",Mutators="",Options="")
 GameConfig=(GameClass="${SPN_PKG}.ArenaMaster",Prefix="DM",Acronym="AM",GameName="ArenaMaster v3",Mutators="",Options="")
 GameConfig=(GameClass="${SPN_PKG}.Freon",Prefix="DM",Acronym="Freon",GameName="Freon (Freeze Tag)",Mutators="",Options="")
@@ -286,6 +414,9 @@ bAdjustSkill=True
 bPlayersBalanceTeams=True
 bBalanceTeams=True
 EOF
+  else
+    echo "WARNING: Skipping 3SPN package with unexpected name: ${SPN_PKG}" >&2
+  fi
 fi
 
 append_mutator_if_missing() {
@@ -308,18 +439,26 @@ append_mutator_if_missing() {
 
 AUTO_ENABLE_MODS_LC="$(printf '%s' "${AUTO_ENABLE_MODS}" | tr '[:upper:]' '[:lower:]')"
 if [ "${AUTO_ENABLE_MODS_LC}" = "true" ]; then
-  UTCOMP_FILE="$(find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f -iname 'utcomp*.u' | sort | head -n1 || true)"
+  UTCOMP_FILE="$(find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f ! -type l -iname 'utcomp*.u' | sort | head -n1 || true)"
   if [ -n "${UTCOMP_FILE}" ]; then
     UTCOMP_PKG="$(basename "${UTCOMP_FILE}" .u)"
     UTCOMP_PKG="${UTCOMP_PKG%.U}"
-    append_mutator_if_missing "${UTCOMP_PKG}.MutUTComp"
+    if printf '%s' "${UTCOMP_PKG}" | grep -Eq '^[A-Za-z0-9_-]+$'; then
+      append_mutator_if_missing "${UTCOMP_PKG}.MutUTComp"
+    else
+      echo "WARNING: Skipping UTComp package with unexpected name: ${UTCOMP_PKG}" >&2
+    fi
   fi
 
-  SMARTER_FILE="$(find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f -iname 'smarterbots.u' | sort | head -n1 || true)"
+  SMARTER_FILE="$(find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f ! -type l -iname 'smarterbots.u' | sort | head -n1 || true)"
   if [ -n "${SMARTER_FILE}" ]; then
     SMARTER_PKG="$(basename "${SMARTER_FILE}" .u)"
     SMARTER_PKG="${SMARTER_PKG%.U}"
-    append_mutator_if_missing "${SMARTER_PKG}.MutSmartBots"
+    if printf '%s' "${SMARTER_PKG}" | grep -Eq '^[A-Za-z0-9_-]+$'; then
+      append_mutator_if_missing "${SMARTER_PKG}.MutSmartBots"
+    else
+      echo "WARNING: Skipping SmarterBots package with unexpected name: ${SMARTER_PKG}" >&2
+    fi
   fi
 fi
 
@@ -352,14 +491,18 @@ if [ -n "${EFFECTIVE_MUTATORS}" ]; then
 fi
 SERVER_URL="${START_MAP}?Game=${START_GAMETYPE}?MinPlayers=${MIN_PLAYERS}?MaxPlayers=${MAX_PLAYERS}?Difficulty=${BOT_DIFFICULTY}${MUTATOR_QUERY}"
 
-printf '%s\n%s\n' "${UCC_BIN}" "${SERVER_URL}" > "${RUNTIME_SYS_DIR}/.server-launch"
+LAUNCH_TMP="$(mktemp "${RUNTIME_SYS_DIR}/.server-launch.XXXXXX")"
+printf '%s\n%s\n' "${UCC_BIN}" "${SERVER_URL}" > "${LAUNCH_TMP}"
+chmod 0444 "${LAUNCH_TMP}"
+mv -f "${LAUNCH_TMP}" "${RUNTIME_SYS_DIR}/.server-launch"
 if [ -f "${RUNTIME_SYS_DIR}/DefUser.ini" ] && [ ! -f "${RUNTIME_SYS_DIR}/User.ini" ]; then
   cp -pf "${RUNTIME_SYS_DIR}/DefUser.ini" "${RUNTIME_SYS_DIR}/User.ini"
 fi
 
-echo "Finalizing permissions on game, redirect, runtime System, and log directories..."
+echo "Finalizing permissions on game, redirect, and runtime System directories..."
 chown -R 0:0 "${UT_DIR}" "${REDIRECT_ROOT}" "${RUNTIME_SYS_DIR}"
 chmod -R u+rwX,go+rX,go-w "${UT_DIR}" "${REDIRECT_ROOT}" "${RUNTIME_SYS_DIR}"
+chmod 0600 "${MOD_ASSETS_MANIFEST}"
 chmod 0444 "${RUNTIME_SYS_DIR}/.server-launch"
 
 # Sticky bit (1775, root:ut2004) keeps binaries, .so libraries, .u packages, Default.ini,
@@ -367,11 +510,8 @@ chmod 0444 "${RUNTIME_SYS_DIR}/.server-launch"
 # (MapVoteHistory, User.ini, UTComp, WebAdmin edits) during an active game session.
 chown 0:1000 "${RUNTIME_SYS_DIR}"
 chmod 1775 "${RUNTIME_SYS_DIR}"
-find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f -iname '*.ini' \
+find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f ! -type l -iname '*.ini' \
   ! -iname 'Default.ini' ! -iname 'DefUser.ini' \
-  -exec chown 1000:1000 {} + -exec chmod 0644 {} +
-
-chown -R 1000:1000 "${LOGS_DIR}"
-chmod 0750 "${LOGS_DIR}"
+  -exec chown -h 1000:1000 {} + -exec chmod 0644 {} +
 
 echo "UT2004 initialization complete (server URL: ${SERVER_URL})."

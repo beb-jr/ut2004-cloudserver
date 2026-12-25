@@ -65,6 +65,15 @@ SYSCTL_EOF
 chmod 0644 /etc/sysctl.d/99-ut2004-hardening.conf
 sysctl --system >/dev/null 2>&1 || true
 
+# 1c. Reserve host UID/GID 1000 for the unprivileged container user so future local
+#     host accounts cannot accidentally inherit ownership of runtime-system INIs.
+if ! getent group 1000 >/dev/null 2>&1 && ! getent group ut2004 >/dev/null 2>&1; then
+  groupadd -g 1000 ut2004
+fi
+if ! getent passwd 1000 >/dev/null 2>&1 && ! getent passwd ut2004 >/dev/null 2>&1; then
+  useradd -M -u 1000 -g 1000 -d /nonexistent -s /usr/sbin/nologin ut2004
+fi
+
 # 2. Write / refresh Docker stack, config template, and Secret Manager pointer file on every boot
 echo "[vm-init] Writing Docker stack, config template, and host scripts..."
 mkdir -p /opt/ut2004/docker /opt/ut2004/config /var/lib/ut2004
@@ -145,12 +154,17 @@ PYEOF
 
 ENABLE_US_GEO="true"
 GEO_EXTRA_ALLOWED_CIDRS=""
+REDIRECT_PORT="8081"
 if [ -f "$${SERVER_ENV}" ]; then
   VAL_GEO="$(eval_key "$${SERVER_ENV}" ENABLE_US_GEO)"
   if [ -n "$${VAL_GEO}" ]; then
     ENABLE_US_GEO="$${VAL_GEO}"
   fi
   GEO_EXTRA_ALLOWED_CIDRS="$(eval_key "$${SERVER_ENV}" GEO_EXTRA_ALLOWED_CIDRS)"
+  VAL_RED_PORT="$(eval_key "$${SERVER_ENV}" REDIRECT_PORT)"
+  if printf '%s' "$${VAL_RED_PORT}" | grep -Eq '^[0-9]+$' && [ "$${VAL_RED_PORT}" -ge 1024 ] && [ "$${VAL_RED_PORT}" -le 65535 ]; then
+    REDIRECT_PORT="$${VAL_RED_PORT}"
+  fi
 fi
 
 # Detect external network interface reliably even before DHCP sets the default route
@@ -270,6 +284,30 @@ PYEOF
   fi
 fi
 
+# True pre-conntrack US-only GeoIP drop in raw PREROUTING for published service ports
+# (so non-US floods are discarded before conntrack table allocation and hashlimit).
+if iptables -t raw -L PREROUTING >/dev/null 2>&1; then
+  iptables -t raw -N UT2004-RAW 2>/dev/null || true
+  if ! iptables -t raw -C PREROUTING -j UT2004-RAW 2>/dev/null; then
+    iptables -t raw -I PREROUTING 1 -j UT2004-RAW
+  fi
+  iptables -t raw -F UT2004-RAW
+  if [ "$${ENABLE_US_GEO}" = "true" ]; then
+    if ipset list us_ipv4 >/dev/null 2>&1; then
+      iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p udp --dport 7777:7778 -m set ! --match-set us_ipv4 src -j DROP
+      if [ "$${REDIRECT_PORT}" -lt 32768 ]; then
+        iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p tcp --dport "$${REDIRECT_PORT}" -m set ! --match-set us_ipv4 src -j DROP
+      fi
+    else
+      iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p udp --dport 7777:7778 -j DROP
+      if [ "$${REDIRECT_PORT}" -lt 32768 ]; then
+        iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p tcp --dport "$${REDIRECT_PORT}" -j DROP
+      fi
+    fi
+  fi
+  iptables -t raw -A UT2004-RAW -j RETURN
+fi
+
 # Block runtime containers (172.28.0.0/24) from initiating NEW connections to host-bound services
 # (such as sshd), while allowing ESTABLISHED,RELATED replies for loopback WebAdmin (127.0.0.1:8080).
 if ! iptables -C INPUT -s 172.28.0.0/24 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
@@ -341,11 +379,12 @@ RUNTIME_ENV="/opt/ut2004/runtime.env"
 DATA_DIR="/var/lib/ut2004"
 GAME_DIR="$${DATA_DIR}/game"
 RUNTIME_SYS_DIR="$${DATA_DIR}/runtime-system"
-LOGS_DIR="$${DATA_DIR}/logs"
 MODS_DIR="$${DATA_DIR}/mods"
 REDIRECT_DIR="$${DATA_DIR}/redirect"
 STAMP_FILE="$${DATA_DIR}/.base-generation"
+IMG_STAMP="$${DATA_DIR}/.image-build-stamp"
 COMPOSE_FILE="/opt/ut2004/docker/docker-compose.yml"
+REDIRECT_IMAGE="nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0"
 
 # 1. Read configuration safely via Python (no shell eval of secret values)
 eval_key() {
@@ -541,11 +580,11 @@ REDIRECT_TOKEN="$(python3 -c 'import secrets; print(secrets.token_hex(16))')"
 REDIRECT_URL="http://$${PUBLIC_HOST}:$${REDIRECT_PORT}/$${REDIRECT_TOKEN}/"
 echo "Detected external IP: $${EXTERNAL_IP} (public host: $${PUBLIC_HOST}, redirect port: $${REDIRECT_PORT})"
 
-mkdir -p "$${GAME_DIR}" "$${RUNTIME_SYS_DIR}" "$${LOGS_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
+mkdir -p "$${GAME_DIR}" "$${RUNTIME_SYS_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
 chown 0:0 "$${GAME_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
 chmod 0755 "$${GAME_DIR}" "$${MODS_DIR}" "$${REDIRECT_DIR}"
-chown 1000:1000 "$${LOGS_DIR}"
-chmod 0750 "$${LOGS_DIR}"
+# Remove obsolete host logs bind-mount directory (logs now live in bounded container tmpfs)
+rm -rf "$${DATA_DIR}/logs"
 
 # 4. Pull and extract base UT2004 server assets from private GCS bucket
 BASE_OBJECT="gs://$${ASSETS_BUCKET}/base/ut2004-base.tar.gz"
@@ -567,7 +606,8 @@ if [ "$${REMOTE_GEN}" != "$${LOCAL_GEN}" ] || [ ! -d "$${GAME_DIR}/Maps" ]; then
   rm -f "$${TMP_TAR}"
   gcloud storage cp "$${BASE_OBJECT}" "$${TMP_TAR}"
   DOWNLOADED_SIZE="$(du -h "$${TMP_TAR}" | awk '{print $1}')"
-  echo "Downloaded $${DOWNLOADED_SIZE}. Extracting base UT2004 assets into $${GAME_DIR}..."
+  echo "Downloaded $${DOWNLOADED_SIZE}. Cleaning and extracting base UT2004 assets into $${GAME_DIR}..."
+  find "$${GAME_DIR}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
   tar --no-same-owner --no-same-permissions \
     --checkpoint=5000 \
     --checkpoint-action=echo='  ...extracting base assets (%u tar records read)' \
@@ -603,11 +643,34 @@ chmod 0600 "$${RUNTIME_ENV}"
 # 7. Build (cached after first boot), run ut2004-init attached for live logs, then start runtime containers
 export COMPOSE_ANSI=never
 export BUILDKIT_PROGRESS=plain
-echo "[6/8] Building UT2004 Docker images (cached after first boot; first build takes ~2-3 min)..."
+echo "[6/8] Building UT2004 Docker images (security-refreshed weekly; cached otherwise)..."
 docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" down --remove-orphans || true
-docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build
-if ! docker image inspect nginxinc/nginx-unprivileged:1.27-alpine >/dev/null 2>&1; then
-  echo "Pulling nginx redirect image..."
+NEED_IMG_REFRESH=0
+if [ ! -f "$${IMG_STAMP}" ]; then
+  NEED_IMG_REFRESH=1
+elif find "$${IMG_STAMP}" -mtime +7 -print -quit 2>/dev/null | grep -q .; then
+  NEED_IMG_REFRESH=2
+fi
+if [ "$${NEED_IMG_REFRESH}" -eq 2 ]; then
+  echo "Image build stamp is >7 days old; refreshing security updates (--pull --no-cache)..."
+  if docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build --pull --no-cache; then
+    date -u +%s > "$${IMG_STAMP}"
+  else
+    echo "WARNING: Weekly --pull --no-cache rebuild failed; falling back to cached build." >&2
+    docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build
+  fi
+elif [ "$${NEED_IMG_REFRESH}" -eq 1 ]; then
+  if docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build --pull; then
+    date -u +%s > "$${IMG_STAMP}"
+  else
+    echo "WARNING: --pull rebuild failed; falling back to cached build." >&2
+    docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build
+  fi
+else
+  docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build
+fi
+if ! docker image inspect "$${REDIRECT_IMAGE}" >/dev/null 2>&1; then
+  echo "Pulling digest-pinned nginx redirect image..."
   docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" pull redirect
 fi
 

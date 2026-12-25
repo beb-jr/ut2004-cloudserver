@@ -48,7 +48,6 @@ services:
     volumes:
       - /var/lib/ut2004/game:/ut2004:rw
       - /var/lib/ut2004/runtime-system:/ut2004-runtime-system:rw
-      - /var/lib/ut2004/logs:/ut2004-logs:rw
       - /var/lib/ut2004/mods:/ut2004-mods:ro
       - /var/lib/ut2004/redirect:/redirect:rw
       - /opt/ut2004/config:/config:ro
@@ -76,6 +75,7 @@ services:
     read_only: true
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=64m
+      - /ut2004/Logs:rw,noexec,nosuid,nodev,size=64m,uid=1000,gid=1000,mode=0750
     cap_drop:
       - ALL
     security_opt:
@@ -95,7 +95,6 @@ services:
     volumes:
       - /var/lib/ut2004/game:/ut2004:ro
       - /var/lib/ut2004/runtime-system:/ut2004/System:rw
-      - /var/lib/ut2004/logs:/ut2004/Logs:rw
     logging:
       driver: json-file
       options:
@@ -106,7 +105,7 @@ services:
     restart: "no"
 
   redirect:
-    image: nginxinc/nginx-unprivileged:1.27-alpine
+    image: nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0
     container_name: ut2004-redirect
     depends_on:
       ut2004-init:

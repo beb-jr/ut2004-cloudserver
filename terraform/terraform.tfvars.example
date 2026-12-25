@@ -49,8 +49,8 @@ enable_us_geo_restriction = true
 # max_players          = 16
 # bot_difficulty       = 3                 # 0=Novice, 1=Average, 2=Experienced, 3=Skilled, 4=Adept, 5=Masterful, 6=Inhuman, 7=Godlike
 # redirect_port        = 8081
-# oldunreal_patch_url    = ""                # Optional pinned release URL from OldUnreal/UT2004Patches
-# oldunreal_patch_sha256 = ""                # Required 64-hex SHA-256 checksum when oldunreal_patch_url is set
+# oldunreal_patch_url    = "https://github.com/OldUnreal/UT2004Patches/releases/download/3374-rc3/OldUnreal-UT2004Patch3374-Linux-fc0484d6.tar.bz2" # Optional pinned release URL from OldUnreal/UT2004Patches
+# oldunreal_patch_sha256 = "d79eb45fda3ace2b7a68e6a0b9730b7d6602004b111e0b16f3f7cc28f3111572" # Required 64-hex SHA-256 checksum when oldunreal_patch_url is set
 # start_map            = "CTF-FaceClassic"
 # start_gametype       = "XGame.xCTFGame"
 # auto_enable_mods     = true              # Auto-enable uploaded SmarterBots / UTComp mutators

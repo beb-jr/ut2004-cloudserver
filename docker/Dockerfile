@@ -1,12 +1,12 @@
 # Stage 1: Fetch, verify, and extract OldUnreal Linux patch (keeps curl/jq/bzip2 out of final images)
-FROM debian:bookworm-slim AS patch-fetcher
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS patch-fetcher
 
 ARG OLDUNREAL_PATCH_URL=""
 ARG OLDUNREAL_PATCH_SHA256=""
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     bzip2 \
@@ -56,11 +56,11 @@ RUN set -eu; \
     rm -f /tmp/oldunreal-patch.tar.bz2
 
 # Stage 2: One-shot initialization image (runs patch overlay, .uz2 compression, and Python INI merge, then exits)
-FROM debian:bookworm-slim AS init
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS init
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     python3 \
     libstdc++6 \
     zlib1g \
@@ -70,7 +70,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
   && rm -rf /var/lib/apt/lists/* \
   && groupadd -g 1000 ut2004 \
   && useradd -M -u 1000 -g 1000 -s /usr/sbin/nologin ut2004 \
-  && mkdir -p /opt/oldunreal-patch /ut2004 /ut2004-runtime-system /ut2004-logs /ut2004-mods /redirect /config
+  && mkdir -p /opt/oldunreal-patch /ut2004 /ut2004-runtime-system /ut2004-mods /redirect /config
 
 COPY --from=patch-fetcher /opt/oldunreal-patch /opt/oldunreal-patch
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
@@ -80,11 +80,11 @@ RUN chmod 0755 /usr/local/bin/entrypoint.sh /usr/local/bin/merge-ini.py
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 
 # Stage 3: Minimal runtime image for long-running ucc-bin server (no python3, curl, jq, or bzip2)
-FROM debian:bookworm-slim AS runtime
+FROM debian:bookworm-slim@sha256:8fc23199a66929a35c183c2592c022cd5a99f07fd512fc0e1b9cee4b7329fe2c AS runtime
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     libstdc++6 \
     zlib1g \
     libgcc-s1 \
