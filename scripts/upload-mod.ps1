@@ -30,7 +30,7 @@ if ([string]::IsNullOrWhiteSpace($BucketName)) {
 
 $resolvedModPath = (Resolve-Path -LiteralPath $ModPath).Path
 $allowedExts = @(".ut2", ".u", ".utx", ".usx", ".uax", ".ukx", ".int", ".ucl", ".ini", ".noserverpackage")
-$reservedInis = @("ut2004.ini", "default.ini", "user.ini", "defuser.ini")
+$reservedInis = @("ut2004.ini", "default.ini", "user.ini", "defuser.ini", "xadmin.ini", "build.ini", "defunrealed.ini", "mapvotehistory.ini")
 $reservedPackages = @(
     "assaultbp.u", "bonuspack.u", "core.u", "editor.u", "engine.u", "fire.u",
     "gameplay.u", "gui2k4.u", "ipdrv.u", "onslaught.u", "onslaughtbp.u",
@@ -41,6 +41,9 @@ $reservedPackages = @(
     "xpickups.u", "xpickups_rc.u", "xvoting.u", "xweapons.u", "xweapons_rc.u",
     "xwebadmin.u"
 )
+$reservedSystemStems = @($reservedPackages | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }) + @(
+    "ut2004", "alaudio", "d3ddrv", "opengldrv", "sdl", "window", "windrv", "xmldrv"
+)
 
 $files = @()
 if (Test-Path -LiteralPath $resolvedModPath -PathType Leaf) {
@@ -48,11 +51,12 @@ if (Test-Path -LiteralPath $resolvedModPath -PathType Leaf) {
     if (-not ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
         $ext = $item.Extension.ToLowerInvariant()
         $nameLower = $item.Name.ToLowerInvariant()
+        $stemLower = [System.IO.Path]::GetFileNameWithoutExtension($nameLower)
         if ($reservedInis -contains $nameLower) {
             Write-Warning "Skipping reserved core INI file: $($item.Name)"
         }
-        elseif ($reservedPackages -contains $nameLower) {
-            Write-Warning "Skipping reserved core engine package: $($item.Name)"
+        elseif (($ext -in @(".u", ".int", ".ucl")) -and ($reservedSystemStems -contains $stemLower)) {
+            Write-Warning "Skipping reserved core engine/system file: $($item.Name)"
         }
         elseif ($allowedExts -contains $ext) {
             $files += $item
@@ -66,12 +70,13 @@ elseif (Test-Path -LiteralPath $resolvedModPath -PathType Container) {
         }
         $ext = $_.Extension.ToLowerInvariant()
         $nameLower = $_.Name.ToLowerInvariant()
+        $stemLower = [System.IO.Path]::GetFileNameWithoutExtension($nameLower)
         if ($reservedInis -contains $nameLower) {
             Write-Warning "Skipping reserved core INI file inside mod folder: $($_.FullName)"
             return $false
         }
-        if ($reservedPackages -contains $nameLower) {
-            Write-Warning "Skipping reserved core engine package inside mod folder: $($_.FullName)"
+        if (($ext -in @(".u", ".int", ".ucl")) -and ($reservedSystemStems -contains $stemLower)) {
+            Write-Warning "Skipping reserved core engine/system file inside mod folder: $($_.FullName)"
             return $false
         }
         return ($allowedExts -contains $ext)

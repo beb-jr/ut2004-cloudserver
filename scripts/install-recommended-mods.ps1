@@ -73,6 +73,9 @@ $reservedPackages = @(
     "xpickups.u", "xpickups_rc.u", "xvoting.u", "xweapons.u", "xweapons_rc.u",
     "xwebadmin.u"
 )
+$reservedSystemStems = @($reservedPackages | ForEach-Object { [System.IO.Path]::GetFileNameWithoutExtension($_) }) + @(
+    "ut2004", "alaudio", "d3ddrv", "opengldrv", "sdl", "window", "windrv", "xmldrv"
+)
 $destPrefix = "gs://$BucketName/mods/"
 $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("ut2004-mods-" + [Guid]::NewGuid().ToString("N"))
 
@@ -125,15 +128,16 @@ try {
             Get-Content -LiteralPath $ucl.FullName | ForEach-Object { Write-Host "  $_" }
         }
 
-        $reservedInis = @("ut2004.ini", "default.ini", "user.ini", "defuser.ini")
+        $reservedInis = @("ut2004.ini", "default.ini", "user.ini", "defuser.ini", "xadmin.ini", "build.ini", "defunrealed.ini", "mapvotehistory.ini")
         $uploadFiles = @(Get-ChildItem -LiteralPath $extractDir -File -Recurse | Where-Object {
             if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
                 return $false
             }
             $ext = $_.Extension.ToLowerInvariant()
             $nameLower = $_.Name.ToLowerInvariant()
-            if ($reservedPackages -contains $nameLower) {
-                Write-Warning "Skipping reserved core engine package inside $($mod.FileName): $($_.FullName)"
+            $stemLower = [System.IO.Path]::GetFileNameWithoutExtension($nameLower)
+            if (($ext -in @(".u", ".int", ".ucl")) -and ($reservedSystemStems -contains $stemLower)) {
+                Write-Warning "Skipping reserved core engine/system file inside $($mod.FileName): $($_.FullName)"
                 return $false
             }
             ($allowedExts -contains $ext) -and ($reservedInis -notcontains $nameLower)

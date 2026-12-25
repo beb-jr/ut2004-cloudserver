@@ -66,9 +66,11 @@ while IFS= read -r -d '' old_uz2; do
 done < <(find "${REDIRECT_ROOT}" -maxdepth 2 -type f ! -type l -name '*.uz2' ! -path "${REDIRECT_DIR}/*" -print0)
 find "${REDIRECT_ROOT}" -mindepth 1 -maxdepth 1 -type d ! -path "${REDIRECT_DIR}" -exec rm -rf {} +
 
-# Keep active REDIRECT_DIR inaccessible to UID 1000 while running .uz2 compression
+# Keep active REDIRECT_DIR inaccessible to UID 1000 while running .uz2 compression.
+# Traverse-only 0711 on REDIRECT_ROOT prevents UID 1000 from listing the capability token dir
+# while still allowing traversal into .compress-work (step 8 restores 0755 for Nginx UID 101).
 chown 0:0 "${REDIRECT_ROOT}"
-chmod 0755 "${REDIRECT_ROOT}"
+chmod 0711 "${REDIRECT_ROOT}"
 chown -R 0:0 "${REDIRECT_DIR}"
 chmod 0700 "${REDIRECT_DIR}"
 
@@ -81,7 +83,7 @@ echo "Locking ownership and permissions on game and scratch System directories..
 chown -R 0:0 "${UT_DIR}" "${RUNTIME_SYS_DIR}"
 chmod -R u+rwX,go+rX,go-w "${UT_DIR}" "${RUNTIME_SYS_DIR}"
 chown 0:1000 "${RUNTIME_SYS_DIR}"
-chmod 1775 "${RUNTIME_SYS_DIR}"
+chmod 1770 "${RUNTIME_SYS_DIR}"
 
 # Locate the ucc server binary (path matches runtime mount layout inside ut2004-server)
 UCC_BIN=""
@@ -276,6 +278,25 @@ for entry in os.listdir(redirect_dir):
 PYEOF
 rm -f "${ACTIVE_UZ2_LIST}"
 
+# Terminate any lingering UID 1000 subprocesses inside ut2004-init's PID namespace
+# after Pass 1 compression and before rebuilding runtime-system and UT2004.ini.
+python3 - <<'PYEOF'
+import os
+import signal
+
+pid = os.fork()
+if pid == 0:
+    os.setgroups([])
+    os.setgid(1000)
+    os.setuid(1000)
+    try:
+        os.kill(-1, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    os._exit(0)
+os.waitpid(pid, 0)
+PYEOF
+
 # Wipe scratch RUNTIME_SYS_DIR completely after UID 1000 compression to eliminate any
 # tampering, dropped files, or planted symlinks before installing verified System mods.
 echo "Wiping scratch System directory and rebuilding clean root-owned runtime System..."
@@ -314,16 +335,24 @@ if [ -d "${MODS_DIR}" ]; then
         fi
         ;;
       int|ucl)
+        if find "${UT_DIR}/System" -maxdepth 1 -type f -iname "${filename}" -print -quit | grep -q .; then
+          echo "WARNING: Skipping mod metadata file colliding with core/stock System file: ${filename}" >&2
+          continue
+        fi
         cp -pf "${mod_file}" "${RUNTIME_SYS_DIR}/${filename}"
         chown 0:0 "${RUNTIME_SYS_DIR}/${filename}"
         chmod 0644 "${RUNTIME_SYS_DIR}/${filename}"
         ;;
       ini)
         case "${filename_lc}" in
-          ut2004.ini|default.ini|user.ini|defuser.ini)
+          ut2004.ini|default.ini|user.ini|defuser.ini|xadmin.ini|build.ini|defunrealed.ini|mapvotehistory.ini)
             echo "Skipping reserved core INI file from mods: ${filename}" >&2
             ;;
           *)
+            if find "${UT_DIR}/System" -maxdepth 1 -type f -iname "${filename}" -print -quit | grep -q .; then
+              echo "WARNING: Skipping mod INI file colliding with core/stock System INI: ${filename}" >&2
+              continue
+            fi
             cp -pf "${mod_file}" "${RUNTIME_SYS_DIR}/${filename}"
             chown 0:0 "${RUNTIME_SYS_DIR}/${filename}"
             chmod 0644 "${RUNTIME_SYS_DIR}/${filename}"
@@ -505,13 +534,13 @@ chmod -R u+rwX,go+rX,go-w "${UT_DIR}" "${REDIRECT_ROOT}" "${RUNTIME_SYS_DIR}"
 chmod 0600 "${MOD_ASSETS_MANIFEST}"
 chmod 0444 "${RUNTIME_SYS_DIR}/.server-launch"
 
-# Sticky bit (1775, root:ut2004) keeps binaries, .so libraries, .u packages, Default.ini,
+# Sticky bit (1770, root:ut2004) keeps binaries, .so libraries, .u packages, Default.ini,
 # and .server-launch immutable to UID 1000 while allowing UT2004 SaveConfig() INI updates
 # (MapVoteHistory, User.ini, UTComp, WebAdmin edits) during an active game session.
 chown 0:1000 "${RUNTIME_SYS_DIR}"
-chmod 1775 "${RUNTIME_SYS_DIR}"
+chmod 1770 "${RUNTIME_SYS_DIR}"
 find "${RUNTIME_SYS_DIR}" -maxdepth 1 -type f ! -type l -iname '*.ini' \
   ! -iname 'Default.ini' ! -iname 'DefUser.ini' \
-  -exec chown -h 1000:1000 {} + -exec chmod 0644 {} +
+  -exec chown -h 1000:1000 {} + -exec chmod 0600 {} +
 
 echo "UT2004 initialization complete (server URL: ${SERVER_URL})."

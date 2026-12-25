@@ -17,8 +17,16 @@ if ! command -v docker >/dev/null 2>&1; then
   dpkg-reconfigure -f noninteractive unattended-upgrades || true
 
   install -m 0755 -d /etc/apt/keyrings
-  curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o /etc/apt/keyrings/docker.gpg
-  chmod a+r /etc/apt/keyrings/docker.gpg
+  TMP_DOCKER_GPG="$(mktemp)"
+  curl -fsSL https://download.docker.com/linux/debian/gpg | gpg --dearmor -o "$${TMP_DOCKER_GPG}"
+  DOCKER_FPR="$(gpg --batch --with-colons --show-keys "$${TMP_DOCKER_GPG}" | awk -F: '/^fpr:/ {print $10; exit}')"
+  if [ "$${DOCKER_FPR}" != "9DC858229FC7DD38854AE2D88D81803C0EBFCD88" ]; then
+    rm -f "$${TMP_DOCKER_GPG}"
+    echo "ERROR: Unexpected Docker APT GPG key fingerprint: $${DOCKER_FPR}" >&2
+    exit 1
+  fi
+  install -m 0644 "$${TMP_DOCKER_GPG}" /etc/apt/keyrings/docker.gpg
+  rm -f "$${TMP_DOCKER_GPG}"
   echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/debian bookworm stable" > /etc/apt/sources.list.d/docker.list
   apt-get update
   apt-get install -y --no-install-recommends \
@@ -39,6 +47,17 @@ if ! command -v ipset >/dev/null 2>&1; then
   apt-get update
   apt-get install -y --no-install-recommends ipset
 fi
+
+# Ensure unattended-upgrades never restarts docker.service mid-match; Docker CE packages
+# are upgraded safely pre-start during bootstrap-ut2004.sh's 7-day refresh window.
+cat <<'UU_EOF' > /etc/apt/apt.conf.d/52unattended-upgrades-ut2004
+Unattended-Upgrade::Package-Blacklist {
+    "docker-ce";
+    "docker-ce-cli";
+    "containerd.io";
+};
+UU_EOF
+chmod 0644 /etc/apt/apt.conf.d/52unattended-upgrades-ut2004
 
 # 1b. Kernel network sysctl hardening (SYN flood cookies, strict reverse-path filtering, no ICMP redirects/source-routing)
 cat <<'SYSCTL_EOF' > /etc/sysctl.d/99-ut2004-hardening.conf
@@ -64,6 +83,19 @@ net.ipv6.conf.default.accept_source_route = 0
 SYSCTL_EOF
 chmod 0644 /etc/sysctl.d/99-ut2004-hardening.conf
 sysctl --system >/dev/null 2>&1 || true
+
+# Disable unnecessary host listeners (LLMNR/mDNS on :5355 and local exim4 SMTP on :25)
+mkdir -p /etc/systemd/resolved.conf.d
+cat <<'RESOLVED_EOF' > /etc/systemd/resolved.conf.d/99-ut2004-no-llmnr.conf
+[Resolve]
+LLMNR=no
+MulticastDNS=no
+RESOLVED_EOF
+chmod 0644 /etc/systemd/resolved.conf.d/99-ut2004-no-llmnr.conf
+if systemctl is-active --quiet systemd-resolved.service; then
+  systemctl restart systemd-resolved.service || true
+fi
+systemctl disable --now exim4.service >/dev/null 2>&1 || true
 
 # 1c. Reserve host UID/GID 1000 for the unprivileged container user so future local
 #     host accounts cannot accidentally inherit ownership of runtime-system INIs.
@@ -305,11 +337,15 @@ if iptables -t raw -L PREROUTING >/dev/null 2>&1; then
       iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p udp --dport 7777:7778 -m set ! --match-set us_ipv4 src -j DROP
       if [ "$${REDIRECT_PORT}" -lt 32768 ]; then
         iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p tcp --dport "$${REDIRECT_PORT}" -m set ! --match-set us_ipv4 src -j DROP
+      else
+        iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p tcp --syn --dport "$${REDIRECT_PORT}" -m set ! --match-set us_ipv4 src -j DROP
       fi
     else
       iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p udp --dport 7777:7778 -j DROP
       if [ "$${REDIRECT_PORT}" -lt 32768 ]; then
         iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p tcp --dport "$${REDIRECT_PORT}" -j DROP
+      else
+        iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p tcp --syn --dport "$${REDIRECT_PORT}" -j DROP
       fi
     fi
   fi
@@ -350,6 +386,16 @@ if [ "$${ENABLE_QUERY_PORT}" = "true" ]; then
 else
   iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7778 -j DROP
 fi
+# 2b. Upper-bound game port (7777/udp) flood ceilings BEFORE ESTABLISHED check so a 1-packet
+#     handshake reply cannot unlock uncapped floods, while preserving high-FPS & shared-NAT play.
+iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7777 \
+  -m hashlimit --hashlimit-name ut2004_game_flw --hashlimit-mode srcip,srcport \
+  --hashlimit-htable-max 32768 --hashlimit-htable-expire 30000 \
+  --hashlimit-above 350/sec --hashlimit-burst 500 -j DROP
+iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7777 \
+  -m hashlimit --hashlimit-name ut2004_game_ip --hashlimit-mode srcip \
+  --hashlimit-htable-max 32768 --hashlimit-htable-expire 30000 \
+  --hashlimit-above 1500/sec --hashlimit-burst 2000 -j DROP
 # 3. Allow replies to established/related sessions (zero rate limit on active gameplay).
 iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 # 4. Block ALL non-ESTABLISHED outbound/lateral/metadata packets originating from runtime containers.
@@ -365,8 +411,14 @@ iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7777 \
   --hashlimit-above 5/sec --hashlimit-burst 15 -j DROP
 iptables -A DOCKER-USER -j RETURN
 
-# Block all IPv6 container forwarding so IPv4 DOCKER-USER controls cannot be bypassed over IPv6
+# Block all IPv6 container forwarding and bridge-to-host NEW traffic so IPv4 controls cannot be bypassed over IPv6
 if command -v ip6tables >/dev/null 2>&1; then
+  if ! ip6tables -C INPUT -i br-+ -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
+    ip6tables -I INPUT 1 -i br-+ -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  fi
+  if ! ip6tables -C INPUT -i docker0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP 2>/dev/null; then
+    ip6tables -I INPUT 1 -i docker0 -m conntrack ! --ctstate ESTABLISHED,RELATED -j DROP
+  fi
   ip6tables -N DOCKER-USER 2>/dev/null || true
   if ! ip6tables -C FORWARD -j DOCKER-USER 2>/dev/null; then
     ip6tables -I FORWARD 1 -j DOCKER-USER
@@ -396,7 +448,6 @@ REDIRECT_DIR="$${DATA_DIR}/redirect"
 STAMP_FILE="$${DATA_DIR}/.base-generation"
 IMG_STAMP="$${DATA_DIR}/.image-build-stamp"
 COMPOSE_FILE="/opt/ut2004/docker/docker-compose.yml"
-REDIRECT_IMAGE="nginxinc/nginx-unprivileged:1.27-alpine@sha256:65e3e85dbaed8ba248841d9d58a899b6197106c23cb0ff1a132b7bfe0547e4c0"
 
 # 1. Read configuration safely via Python (no shell eval of secret values)
 eval_key() {
@@ -669,7 +720,15 @@ elif find "$${IMG_STAMP}" -mtime +7 -print -quit 2>/dev/null | grep -q .; then
   NEED_IMG_REFRESH=2
 fi
 if [ "$${NEED_IMG_REFRESH}" -eq 2 ]; then
-  echo "Image build stamp is >7 days old; refreshing security updates (--pull --no-cache)..."
+  echo "Image build stamp is >7 days old; refreshing host Docker CE packages and container images..."
+  if DEBIAN_FRONTEND=noninteractive apt-get update && \
+     DEBIAN_FRONTEND=noninteractive apt-get install -y --only-upgrade --no-install-recommends \
+       docker-ce docker-ce-cli containerd.io docker-compose-plugin; then
+    systemctl start docker.service || true
+    /opt/ut2004/apply-firewall.sh --offline
+  else
+    echo "WARNING: Host Docker CE package refresh failed; continuing with installed version." >&2
+  fi
   if docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build --pull --no-cache; then
     date -u +%s > "$${IMG_STAMP}"
   else
@@ -685,10 +744,6 @@ elif [ "$${NEED_IMG_REFRESH}" -eq 1 ]; then
   fi
 else
   docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" build
-fi
-if ! docker image inspect "$${REDIRECT_IMAGE}" >/dev/null 2>&1; then
-  echo "Pulling digest-pinned nginx redirect image..."
-  docker compose -f "$${COMPOSE_FILE}" --env-file "$${RUNTIME_ENV}" pull redirect
 fi
 
 echo "[7/8] Running ut2004-init (OldUnreal patch overlay, mod .uz2 compression, UT2004.ini merge)..."
