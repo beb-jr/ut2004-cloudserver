@@ -95,7 +95,8 @@ chmod 0644 /etc/systemd/resolved.conf.d/99-ut2004-no-llmnr.conf
 if systemctl is-active --quiet systemd-resolved.service; then
   systemctl restart systemd-resolved.service || true
 fi
-systemctl disable --now exim4.service >/dev/null 2>&1 || true
+systemctl mask --now exim4.service >/dev/null 2>&1 || true
+systemctl disable --now exim4-base.timer >/dev/null 2>&1 || true
 
 # 1c. Reserve host UID/GID 1000 for the unprivileged container user so future local
 #     host accounts cannot accidentally inherit ownership of runtime-system INIs.
