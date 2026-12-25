@@ -13,6 +13,9 @@ param(
     [switch]$SkipRecommendedMods,
 
     [Parameter(Mandatory = $false)]
+    [switch]$EnableQueryPort,
+
+    [Parameter(Mandatory = $false)]
     [switch]$SkipStart
 )
 
@@ -44,6 +47,52 @@ function Read-YesNo {
         }
         Write-Host "  Please enter 'y' or 'n'." -ForegroundColor Yellow
     }
+}
+
+function Set-TfvarsBoolSetting {
+    param(
+        [string]$FilePath,
+        [string]$Key,
+        [bool]$Value,
+        [string]$InsertAfterKey = ""
+    )
+    $raw = [System.IO.File]::ReadAllText($FilePath)
+    $eol = if ($raw.Contains("`r`n")) { "`r`n" } else { "`n" }
+    $lines = New-Object System.Collections.Generic.List[string]
+    if ($raw.Length -gt 0) {
+        $split = $raw -split "\r?\n"
+        foreach ($l in $split) { $lines.Add($l) }
+        if ($raw.EndsWith("`n")) { $lines.RemoveAt($lines.Count - 1) }
+    }
+    $valStr = if ($Value) { "true" } else { "false" }
+    $newLine = "$Key = $valStr"
+    $updated = $false
+    for ($i = 0; $i -lt $lines.Count; $i++) {
+        if ($lines[$i] -match "^\s*#?\s*$([regex]::Escape($Key))\s*=") {
+            $lines[$i] = $newLine
+            $updated = $true
+            break
+        }
+    }
+    if (-not $updated) {
+        $insertIdx = -1
+        if (-not [string]::IsNullOrWhiteSpace($InsertAfterKey)) {
+            for ($i = 0; $i -lt $lines.Count; $i++) {
+                if ($lines[$i] -match "^\s*$([regex]::Escape($InsertAfterKey))\s*=") {
+                    $insertIdx = $i + 1
+                    break
+                }
+            }
+        }
+        if ($insertIdx -ge 0) {
+            $lines.Insert($insertIdx, $newLine)
+        }
+        else {
+            $lines.Add($newLine)
+        }
+    }
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($FilePath, (($lines -join $eol) + $eol), $utf8NoBom)
 }
 
 function Get-TerraformOutputSafe {
@@ -173,6 +222,30 @@ while ($true) {
     Write-Host "  terraform\terraform.tfvars still has the placeholder project_id ('your-gcp-project-id')." -ForegroundColor Yellow
     $null = Read-Host "  Update project_id in terraform\terraform.tfvars, then press Enter to re-check"
 }
+
+$defaultQueryPort = $false
+foreach ($line in (Get-Content -LiteralPath $tfvarsPath)) {
+    if ($line -match '^\s*enable_query_port\s*=\s*(true|false)\b') {
+        $defaultQueryPort = ($Matches[1].ToLowerInvariant() -eq "true")
+        break
+    }
+}
+if ($PSBoundParameters.ContainsKey("EnableQueryPort")) {
+    $selectedQueryPort = [bool]$EnableQueryPort
+    $qpLabel = if ($selectedQueryPort) { "ENABLED" } else { "CLOSED (default)" }
+    Write-Host "  UDP 7778 query port (-EnableQueryPort): $qpLabel" -ForegroundColor Cyan
+}
+else {
+    Write-Host ""
+    Write-Host "  Optional: UT2004 UDP query port (7778/udp)" -ForegroundColor Cyan
+    Write-Host "    - Closed by default (recommended): stealth against scanners; friends join via console 'open host:7777'."
+    Write-Host "    - Open (opt-in): lets UT2004's Favorites browser tab ping server status, map, and player count."
+    $selectedQueryPort = Read-YesNo -Prompt "  Open UDP 7778 query port for UT2004 Favorites browser pings?" -DefaultYes $defaultQueryPort
+}
+Set-TfvarsBoolSetting -FilePath $tfvarsPath -Key "enable_query_port" -Value $selectedQueryPort -InsertAfterKey "enable_us_geo_restriction"
+$qpValueText = if ($selectedQueryPort) { "true" } else { "false" }
+Write-Host "  Saved enable_query_port = $qpValueText in terraform\terraform.tfvars." -ForegroundColor Green
+
 Write-Host "  terraform\terraform.tfvars is ready." -ForegroundColor Green
 Write-Host ""
 

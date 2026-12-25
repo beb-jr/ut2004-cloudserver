@@ -153,12 +153,17 @@ PYEOF
 }
 
 ENABLE_US_GEO="true"
+ENABLE_QUERY_PORT="false"
 GEO_EXTRA_ALLOWED_CIDRS=""
 REDIRECT_PORT="8081"
 if [ -f "$${SERVER_ENV}" ]; then
   VAL_GEO="$(eval_key "$${SERVER_ENV}" ENABLE_US_GEO)"
   if [ -n "$${VAL_GEO}" ]; then
     ENABLE_US_GEO="$${VAL_GEO}"
+  fi
+  VAL_QP="$(eval_key "$${SERVER_ENV}" ENABLE_QUERY_PORT)"
+  if [ "$${VAL_QP}" = "true" ] || [ "$${VAL_QP}" = "false" ]; then
+    ENABLE_QUERY_PORT="$${VAL_QP}"
   fi
   GEO_EXTRA_ALLOWED_CIDRS="$(eval_key "$${SERVER_ENV}" GEO_EXTRA_ALLOWED_CIDRS)"
   VAL_RED_PORT="$(eval_key "$${SERVER_ENV}" REDIRECT_PORT)"
@@ -292,6 +297,9 @@ if iptables -t raw -L PREROUTING >/dev/null 2>&1; then
     iptables -t raw -I PREROUTING 1 -j UT2004-RAW
   fi
   iptables -t raw -F UT2004-RAW
+  if [ "$${ENABLE_QUERY_PORT}" != "true" ]; then
+    iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p udp --dport 7778 -j DROP
+  fi
   if [ "$${ENABLE_US_GEO}" = "true" ]; then
     if ipset list us_ipv4 >/dev/null 2>&1; then
       iptables -t raw -A UT2004-RAW -i "$${EXT_IF}" -p udp --dport 7777:7778 -m set ! --match-set us_ipv4 src -j DROP
@@ -332,12 +340,16 @@ if [ "$${ENABLE_US_GEO}" = "true" ]; then
     iptables -A DOCKER-USER -i "$${EXT_IF}" -d 172.28.0.0/24 -j DROP
   fi
 fi
-# 2. Rate-limit UT2004 query port (7778/udp) BEFORE ESTABLISHED check so single-tuple
-#    spoofed UDP reflection/amplification floods cannot bypass the limit after 1 reply.
-iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7778 \
-  -m hashlimit --hashlimit-name ut2004_query --hashlimit-mode srcip \
-  --hashlimit-htable-max 32768 --hashlimit-htable-expire 10000 \
-  --hashlimit-above 10/sec --hashlimit-burst 20 -j DROP
+# 2. Enforce query port (7778/udp) policy BEFORE ESTABLISHED check:
+#    closed by default (stealth), or rate-limited if enable_query_port = true.
+if [ "$${ENABLE_QUERY_PORT}" = "true" ]; then
+  iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7778 \
+    -m hashlimit --hashlimit-name ut2004_query --hashlimit-mode srcip \
+    --hashlimit-htable-max 32768 --hashlimit-htable-expire 10000 \
+    --hashlimit-above 10/sec --hashlimit-burst 20 -j DROP
+else
+  iptables -A DOCKER-USER -i "$${EXT_IF}" -p udp --dport 7778 -j DROP
+fi
 # 3. Allow replies to established/related sessions (zero rate limit on active gameplay).
 iptables -A DOCKER-USER -m conntrack --ctstate ESTABLISHED,RELATED -j RETURN
 # 4. Block ALL non-ESTABLISHED outbound/lateral/metadata packets originating from runtime containers.
@@ -363,7 +375,7 @@ if command -v ip6tables >/dev/null 2>&1; then
   ip6tables -A DOCKER-USER -j DROP
 fi
 
-echo "Applied hardened DOCKER-USER, INPUT, and ip6tables rules (mode=$${MODE}, ext_if=$${EXT_IF}, us_geo=$${ENABLE_US_GEO})."
+echo "Applied hardened DOCKER-USER, INPUT, and ip6tables rules (mode=$${MODE}, ext_if=$${EXT_IF}, us_geo=$${ENABLE_US_GEO}, query_port=$${ENABLE_QUERY_PORT})."
 FIREWALL_EOF
 chmod 0700 /opt/ut2004/apply-firewall.sh
 
@@ -444,6 +456,11 @@ ASSETS_BUCKET="$(eval_key "$${SERVER_ENV}" ASSETS_BUCKET)"
 REDIRECT_PORT="$(eval_key "$${SERVER_ENV}" REDIRECT_PORT)"
 if [ -z "$${REDIRECT_PORT}" ]; then
   REDIRECT_PORT="8081"
+fi
+ENABLE_QUERY_PORT="$(eval_key "$${SERVER_ENV}" ENABLE_QUERY_PORT)"
+QUERY_BIND_IP="127.0.0.1"
+if [ "$${ENABLE_QUERY_PORT}" = "true" ]; then
+  QUERY_BIND_IP="0.0.0.0"
 fi
 
 DNS_PROVIDER="none"
@@ -634,10 +651,10 @@ else
   echo "No mods/ prefix found in gs://$${ASSETS_BUCKET}; skipping mod sync."
 fi
 
-# 6. Build runtime.env (0600) with live ephemeral REDIRECT_TOKEN and REDIRECT_URL for Docker Compose
+# 6. Build runtime.env (0600) with live ephemeral REDIRECT_TOKEN, REDIRECT_URL, and QUERY_BIND_IP for Docker Compose
 umask 077
-grep -Ev '^(REDIRECT_TOKEN|REDIRECT_URL)=' "$${SERVER_ENV}" > "$${RUNTIME_ENV}"
-printf '\nREDIRECT_TOKEN=%s\nREDIRECT_URL=%s\n' "$${REDIRECT_TOKEN}" "$${REDIRECT_URL}" >> "$${RUNTIME_ENV}"
+grep -Ev '^(REDIRECT_TOKEN|REDIRECT_URL|QUERY_BIND_IP)=' "$${SERVER_ENV}" > "$${RUNTIME_ENV}"
+printf '\nREDIRECT_TOKEN=%s\nREDIRECT_URL=%s\nQUERY_BIND_IP=%s\n' "$${REDIRECT_TOKEN}" "$${REDIRECT_URL}" "$${QUERY_BIND_IP}" >> "$${RUNTIME_ENV}"
 chmod 0600 "$${RUNTIME_ENV}"
 
 # 7. Build (cached after first boot), run ut2004-init attached for live logs, then start runtime containers

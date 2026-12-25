@@ -145,8 +145,14 @@ variable "redirect_port" {
   }
 }
 
+variable "enable_query_port" {
+  description = "Expose UT2004 UDP query port (7778/udp) so the in-game Favorites browser can ping server status/players. Closed by default to prevent unauthenticated scanner reconnaissance."
+  type        = bool
+  default     = false
+}
+
 variable "allowed_client_cidrs" {
-  description = "CIDR blocks allowed to reach UT2004 game/query (UDP 7777-7778) and redirect (TCP redirect_port). Restrict to friends' IPs if desired."
+  description = "CIDR blocks allowed to reach UT2004 game (UDP 7777; plus UDP 7778 when enable_query_port = true) and redirect (TCP redirect_port). Restrict to friends' IPs if desired."
   type        = list(string)
   default     = ["0.0.0.0/0"]
 }

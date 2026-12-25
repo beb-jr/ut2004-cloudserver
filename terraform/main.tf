@@ -19,6 +19,7 @@ locals {
     "EXTRA_MUTATORS=${var.extra_mutators}",
     "AUTO_ENABLE_MODS=${var.auto_enable_mods ? "true" : "false"}",
     "ENABLE_US_GEO=${var.enable_us_geo_restriction ? "true" : "false"}",
+    "ENABLE_QUERY_PORT=${var.enable_query_port ? "true" : "false"}",
     "GEO_EXTRA_ALLOWED_CIDRS=${join(",", var.geo_extra_allowed_cidrs)}",
     "",
   ])
@@ -190,7 +191,7 @@ resource "google_compute_subnetwork" "ut2004" {
   ip_cidr_range = "10.42.0.0/24"
 }
 
-# Firewall: UT2004 game (7777/udp) and query (7778/udp)
+# Firewall: UT2004 game (7777/udp) and optional query (7778/udp when enable_query_port = true)
 resource "google_compute_firewall" "ut2004_game" {
   name          = "allow-ut2004-game"
   network       = google_compute_network.ut2004.name
@@ -200,7 +201,7 @@ resource "google_compute_firewall" "ut2004_game" {
 
   allow {
     protocol = "udp"
-    ports    = ["7777-7778"]
+    ports    = var.enable_query_port ? ["7777-7778"] : ["7777"]
   }
 }
 

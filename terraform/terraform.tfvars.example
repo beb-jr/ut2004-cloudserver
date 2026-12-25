@@ -15,6 +15,7 @@ zone   = "us-east1-b"
 # allowed_client_cidrs = ["198.51.100.10/32", "203.0.113.25/32"]
 # (If a listed /32 player is outside the US, also add their CIDR to geo_extra_allowed_cidrs or set enable_us_geo_restriction = false.)
 enable_us_geo_restriction = true
+enable_query_port         = false # Closed by default (stealth); set true so UT2004 Favorites browser can ping UDP 7778
 # geo_extra_allowed_cidrs = ["203.0.113.10/32"] # Optional non-US CIDRs allowed through the VM's US GeoIP filter for friends abroad
 
 # Consistent DNS hostname (so friends never need a new IP each game night)

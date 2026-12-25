@@ -28,6 +28,11 @@ output "redirect_port" {
   value       = var.redirect_port
 }
 
+output "enable_query_port" {
+  description = "Whether UDP 7778 query port is open externally for UT2004 Favorites browser pings."
+  value       = var.enable_query_port
+}
+
 output "dns_hostname" {
   description = "Configured Dynamic DNS hostname (empty if using ephemeral IP directly)."
   value       = local.effective_dns_hostname

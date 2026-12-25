@@ -15,8 +15,8 @@ A private, security-hardened, on-demand **Unreal Tournament 2004** dedicated ser
 ## Architecture & Security Summary
 - **US-Only GeoIP Filtering (Pre-Docker, Pre-Conntrack, Fail-Closed):** An early-boot `ut2004-firewall.service` (ordered `Before=docker.service`) and kernel `ipset` + `iptables` (`raw PREROUTING` chain `UT2004-RAW` + `DOCKER-USER`) load ~30,000 Python-validated US IPv4 CIDRs (cached 7 days, auto-refreshed from `ipdeny.com` with `ipverse` fallback) and drop non-US traffic before `conntrack`/`hashlimit` or container startup (failing closed if unavailable), while `ip6tables` drops all IPv6 container forwarding. *(If a friend travels abroad, add their IP to `geo_extra_allowed_cidrs` in `terraform\terraform.tfvars`.)*
 - **Zero Container Outbound Egress, DNS & Lateral Isolation:** Runtime containers live on a dedicated `172.28.0.0/24` bridge (`enable_icc=false`, blocking inter-container traffic) where `DOCKER-USER` and `INPUT` block all non-`ESTABLISHED` outbound, lateral, host-service, and DNS/metadata traffic (`169.254.169.254`). Even a theoretical 0-day RCE in UT2004 cannot open a reverse shell, exfiltrate over DNS, or pivot to Nginx/host services.
-- **Ephemeral Capability-Gated `.uz2` Redirect & Flood Protection:** `.uz2` downloads are served under a fresh per-boot 128-bit (32-hex) capability path (`http://<host>:8081/<token>/`) handed only to clients that already authenticated with `GamePassword` on `7777/udp`, with direct server-disk `Engine.ChannelDownload` disabled (`DownloadManagers=IpDrv.HTTPDownload` only). `iptables` `hashlimit` caps all UDP query traffic (`7778/udp` at `10/sec` burst `20`) and `NEW` game handshakes (`7777/udp` at `5/sec` burst `15`) per IP; Nginx enforces `GET`/`HEAD`-only, `disable_symlinks on;`, Slowloris timeouts, `10` concurrent connections per IP server-wide, and `20r/s` (burst `30`); UT2004 enforces `LoginDelaySeconds=5`, `MaxConnPerIPPerMinute=8`, and `AllowPlayerPortUnreach=False`.
-- **GCP Firewall:** Only `UDP 7777-7778` (game/query) and `TCP 8081` (token-gated read-only `.uz2` redirect) are reachable externally. SSH (`TCP 22`) is restricted exclusively to Google IAP (`35.235.240.0/20`).
+- **Ephemeral Capability-Gated `.uz2` Redirect & Flood Protection:** `.uz2` downloads are served under a fresh per-boot 128-bit (32-hex) capability path (`http://<host>:8081/<token>/`) handed only to clients that already authenticated with `GamePassword` on `7777/udp`, with direct server-disk `Engine.ChannelDownload` disabled (`DownloadManagers=IpDrv.HTTPDownload` only). The unauthenticated `7778/udp` query port is **closed by default** (`enable_query_port = false`, bound to `127.0.0.1:7778` and dropped in `raw PREROUTING` / `DOCKER-USER`; if opted in, `iptables` `hashlimit` caps it at `10/sec` burst `20` per IP). `iptables` `hashlimit` caps `NEW` game handshakes (`7777/udp` at `5/sec` burst `15`) per IP; Nginx enforces `GET`/`HEAD`-only, `disable_symlinks on;`, Slowloris timeouts, `10` concurrent connections per IP server-wide, and `20r/s` (burst `30`); UT2004 enforces `LoginDelaySeconds=5`, `MaxConnPerIPPerMinute=8`, and `AllowPlayerPortUnreach=False`.
+- **GCP Firewall:** Only `UDP 7777` (game; plus optional `UDP 7778` only if `enable_query_port = true`) and `TCP 8081` (token-gated read-only `.uz2` redirect) are reachable externally. SSH (`TCP 22`) is restricted exclusively to Google IAP (`35.235.240.0/20`).
 - **GCP Secret Manager, Least-Privilege IAM & Metadata Isolation:** `server.env` and `dns.env` are stored in **GCP Secret Manager** (never in GCE `startup-script` instance metadata). The VM Service Account only has `roles/storage.objectViewer` on the single private assets bucket plus `roles/secretmanager.secretAccessor` scoped strictly to its two secrets (and a scoped custom Cloud DNS record-updater role only when `dns_provider = "cloud_dns"`), and `DOCKER-USER` drops all container traffic to `169.254.169.254`.
 - **Init/Runtime Container Split, Digest-Pinned Images, Isolated Compression & Clean Crash Recovery:** Multi-stage `Dockerfile` pins `debian:bookworm-slim` (and `nginx-unprivileged`) by SHA-256 digest, runs `apt-get upgrade -y` with a 7-day container security refresh (`--pull --no-cache`), enforces fail-closed SHA-256 verification of the OldUnreal patch (pinned via `oldunreal_patch_sha256` or fetched from GitHub Releases API `.digest`), blocks core `.u` package/asset shadowing, and runs unprivileged (`UID 1000`) `.uz2` compression against a disposable scratch `System` directory (with `O_NOFOLLOW` symlink checks and `0700` `REDIRECT_DIR`) followed by a full wipe of `runtime-system` before installing validated mods and clean `Default.ini` merging. The long-running `ut2004-server` image removes `curl`, `jq`, `bzip2`, and `python3`, runs as `UID 1000` (`/usr/sbin/nologin`, reserved on the host) with `read_only: true` rootfs, read-only game assets (`/ut2004:ro`), sticky-locked `0:0` `System` binaries/packages, `noexec,nosuid,nodev` `tmpfs` (including a bounded `64m` `/ut2004/Logs`), `cap_drop: [ALL]`, `no-new-privileges:true`, CPU/RAM/PID limits, and **no mount access to `/redirect`**. A systemd `ut2004-guardian.service` ensures any runtime `ucc-bin` exit forces `ut2004-init` to wipe `runtime-system` and regenerate `UT2004.ini` before `ut2004-server` starts again.
 - **OS Hardening:** Debian 12 Shielded VM (Secure Boot, vTPM, Integrity Monitoring), OS Login enabled, `block-project-ssh-keys` & `serial-port-enable=FALSE` enforced, kernel network `sysctl` hardening applied, and `unattended-upgrades` enabled.
@@ -58,11 +58,11 @@ gcloud config set project YOUR_GCP_PROJECT_ID
 ## One-Time Setup
 
 ### Guided Setup (Recommended)
-Walk through prerequisites, `terraform apply`, base asset upload, recommended/custom mods, and the first live-logged server start in one interactive script:
+Walk through prerequisites, whether to keep `UDP 7778` closed (default) or opt in for Favorites browser pings, `terraform apply`, base asset upload, recommended/custom mods, and the first live-logged server start in one interactive script:
 ```powershell
 .\scripts\setup.ps1
 ```
-*(Or pass `-Ut2004Path "C:\Path\To\UT2004"` upfront. Supports `-SkipTerraform`, `-SkipAssetUpload`, `-SkipRecommendedMods`, and `-SkipStart` if you want to skip steps.)*
+*(Or pass `-Ut2004Path "C:\Path\To\UT2004"` upfront. Supports `-EnableQueryPort`, `-SkipTerraform`, `-SkipAssetUpload`, `-SkipRecommendedMods`, and `-SkipStart`.)*
 
 ### Manual Step-by-Step Setup
 
@@ -77,6 +77,7 @@ Edit `terraform\terraform.tfvars` and set `project_id` to your GCP project ID (a
 The defaults are already configured for:
 - `region = "us-east1"`, `zone = "us-east1-b"`
 - `enable_us_geo_restriction = true` (set directly in `terraform.tfvars` for easy toggling)
+- `enable_query_port = false` (closed by default for stealth; set `true` to let UT2004's Favorites browser ping `UDP 7778`)
 - `start_map = "CTF-FaceClassic"`, `start_gametype = "XGame.xCTFGame"`, `extra_mutators = "XGame.MutQuadJump,UnrealGame.MutLowGrav"`
 - `min_players = 10`, `max_players = 16`, `bot_difficulty = 3` (Skilled)
 - `use_static_ip = false` (ephemeral IP, `$0` while stopped)
@@ -185,7 +186,7 @@ terraform -chdir=terraform output -raw webadmin_password
 ## How Friends Connect (Zero Client Installs)
 Share the hostname (if DNS is configured) or IP printed by `.\scripts\start.ps1`:
 1. Open UT2004.
-2. Press `~` (tilde) or `F5` to open the console (or add the hostname/IP to **Favorites** in the server browser).
+2. Press `~` (tilde) or `F5` to open the console (adding to **Favorites** for live status/player pings requires `enable_query_port = true`).
 3. Run:
    ```text
    open <HOSTNAME_OR_IP>:7777
@@ -339,4 +340,4 @@ This is an independent, unofficial community automation project and is **not** a
 During Docker image builds or when running optional helper scripts (`.\scripts\install-recommended-mods.ps1`), your environment downloads third-party files directly from upstream sources—such as the [OldUnreal UT2004 Linux Patch](https://github.com/OldUnreal/UT2004Patches) and optional community mods (`3SPN`, `SmarterBots`, `UTComp`) hosted by [Unreal Archive](https://unrealarchive.org). Those third-party works are not covered by this repository's MIT License and remain subject to their respective authors' copyrights, licenses, and terms.
 
 ### Cloud Billing & Operational Security Risk
-Deploying this project provisions billable resources in your own Google Cloud Platform account and exposes legacy 2004 game server protocols (`UDP 7777-7778` and HTTP `.uz2` fast-download `TCP 8081`) to the network ranges you configure. You are solely responsible for all cloud/DNS costs, access controls, password strength, and operational security. Review **[SECURITY.md](./SECURITY.md)** before deploying.
+Deploying this project provisions billable resources in your own Google Cloud Platform account and exposes legacy 2004 game server protocols (`UDP 7777`, optional `UDP 7778` if `enable_query_port = true`, and HTTP `.uz2` fast-download `TCP 8081`) to the network ranges you configure. You are solely responsible for all cloud/DNS costs, access controls, password strength, and operational security. Review **[SECURITY.md](./SECURITY.md)** before deploying.
