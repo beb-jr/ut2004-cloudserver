@@ -162,6 +162,8 @@ Raw `gcloud` equivalent:
 gcloud compute instances stop ut2004-server --zone=us-east1-b --project=YOUR_GCP_PROJECT_ID
 ```
 
+> **Note:** Stopping the VM pauses compute billing at `$0`, but the 30 GB boot disk and GCS assets bucket still incur a small monthly storage charge (~$1–3/month). To eliminate all ongoing charges, see [Destroying the Infrastructure (Stop All Billing)](#destroying-the-infrastructure-stop-all-billing).
+
 ### Open WebAdmin (Browser Control Panel)
 While the VM is running, run:
 ```powershell
@@ -269,6 +271,54 @@ terraform -chdir=terraform apply
 - **Optional static IP (`use_static_ip = true`):** Adds a small hourly charge while the VM is stopped.
 
 > *Cost figures above are rough, non-binding estimates for illustration only. Actual Google Cloud charges vary by region, pricing changes, storage size, runtime hours, and network egress. Always configure [GCP Billing Budgets & Alerts](https://cloud.google.com/billing/docs/how-to/budgets) on your project.*
+
+---
+
+## Destroying the Infrastructure (Stop All Billing)
+
+Stopping the VM pauses compute billing, but persistent storage (the 30 GB boot disk and GCS bucket) continues to accrue small monthly charges. Use Terraform to tear down resources completely when you are done with the server.
+
+### Full Teardown (`$0/month`)
+Run from the repository root and enter `yes` when Terraform prompts for confirmation:
+```powershell
+terraform -chdir=terraform destroy
+```
+
+If `game_password` is not set in `terraform\terraform.tfvars`, Terraform will prompt for `var.game_password` before proceeding—enter any valid non-empty value (no newlines, `$`, quotes, backslashes, or leading `#`).
+
+**What Terraform deletes:**
+- The Compute Engine VM (`ut2004-server`) and its 30 GB `pd-balanced` boot disk (`auto_delete = true`).
+- The private GCS assets bucket (`ut2004-assets-*`) and all uploaded UT2004 game files/mods (`assets_force_destroy = true` by default). *(If you changed `assets_force_destroy = false` in `terraform\terraform.tfvars`, empty the bucket first or set it back to `true` before destroying.)*
+- The optional reserved static IP (if `use_static_ip = true`), Secret Manager secrets (`ut2004-server-server-env` and `ut2004-server-dns-env`), VPC/subnet, firewall rules, and VM service account.
+
+**What Terraform leaves untouched:**
+- Enabled GCP APIs (`disable_on_destroy = false`), which have `$0` idle cost.
+- Any Dynamic DNS `A` record created at runtime on Porkbun, DuckDNS, or an existing GCP Cloud DNS managed zone. Delete the DNS record manually if you no longer want it *(a separately created Cloud DNS managed zone carries its own small monthly GCP charge unless deleted)*.
+
+### Alternative: Destroy Only the VM & Boot Disk (Keep Uploaded GCS Assets)
+If you plan to play again later and want to avoid re-uploading your UT2004 assets and mods, remove just the VM (and optional static IP) while keeping the GCS bucket (~2 GB, roughly `$0.04/month`):
+```powershell
+terraform -chdir=terraform destroy -target=google_compute_instance.ut2004
+```
+If `use_static_ip = true`, also destroy the reserved static IP so it doesn't incur idle charges:
+```powershell
+terraform -chdir=terraform destroy -target=google_compute_instance.ut2004 -target=google_compute_address.ut2004
+```
+When you are ready to spin the server back up, re-provision with:
+```powershell
+terraform -chdir=terraform apply
+.\scripts\restart-server.ps1
+```
+
+### Verify Billing Has Stopped
+Confirm no billable Compute Engine or Cloud Storage resources remain in your project:
+```powershell
+gcloud compute instances list --project=YOUR_GCP_PROJECT_ID
+gcloud compute disks list --project=YOUR_GCP_PROJECT_ID
+gcloud compute addresses list --project=YOUR_GCP_PROJECT_ID
+gcloud storage buckets list --project=YOUR_GCP_PROJECT_ID
+```
+You can also double-check active resources and charges in the **GCP Console → Billing**. If you ran a full teardown and want to redeploy later, run `.\scripts\setup.ps1`.
 
 ---
 
