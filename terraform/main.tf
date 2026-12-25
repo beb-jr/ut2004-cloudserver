@@ -107,8 +107,9 @@ resource "google_secret_manager_secret" "server_env" {
 }
 
 resource "google_secret_manager_secret_version" "server_env" {
-  secret      = google_secret_manager_secret.server_env.id
-  secret_data = local.server_env_content
+  secret          = google_secret_manager_secret.server_env.id
+  secret_data     = local.server_env_content
+  deletion_policy = "DELETE"
 }
 
 resource "google_secret_manager_secret_iam_member" "vm_server_env_accessor" {
@@ -128,8 +129,9 @@ resource "google_secret_manager_secret" "dns_env" {
 }
 
 resource "google_secret_manager_secret_version" "dns_env" {
-  secret      = google_secret_manager_secret.dns_env.id
-  secret_data = local.dns_env_content
+  secret          = google_secret_manager_secret.dns_env.id
+  secret_data     = local.dns_env_content
+  deletion_policy = "DELETE"
 }
 
 resource "google_secret_manager_secret_iam_member" "vm_dns_env_accessor" {
@@ -226,8 +228,10 @@ resource "google_compute_instance" "ut2004" {
   zone                      = var.zone
   tags                      = ["ut2004-server"]
   allow_stopping_for_update = true
+  deletion_protection       = false
 
   boot_disk {
+    auto_delete = true
     initialize_params {
       image = "debian-cloud/debian-12"
       size  = var.disk_size_gb

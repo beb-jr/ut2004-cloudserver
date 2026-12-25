@@ -40,9 +40,9 @@ variable "assets_bucket_name" {
 }
 
 variable "assets_force_destroy" {
-  description = "Allow terraform destroy to delete the GCS assets bucket even when non-empty (false protects uploaded UT2004 assets)."
+  description = "Allow terraform destroy to delete the GCS assets bucket even when non-empty (set to false to protect uploaded UT2004 assets)."
   type        = bool
-  default     = false
+  default     = true
 }
 
 variable "use_static_ip" {
