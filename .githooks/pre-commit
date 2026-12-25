@@ -1,0 +1,76 @@
+#!/bin/sh
+set -eu
+
+# 1. Block sensitive filenames, local state, keys, and proprietary game assets
+staged_files="$(git diff --cached --name-only --diff-filter=ACMR)"
+if [ -n "$staged_files" ]; then
+  bad_files=""
+  OLD_IFS="$IFS"
+  IFS='
+'
+  for file in $staged_files; do
+    base="${file##*/}"
+    case "$base" in
+      *.tfstate|*.tfstate.*|*.tfplan|tfplan)
+        bad_files="${bad_files}  - ${file} (Terraform state/plan)\n"
+        ;;
+      *.tfvars.example|*.tfvars.json.example|.env.example|*.env.example)
+        ;;
+      *.tfvars|*.tfvars.json)
+        bad_files="${bad_files}  - ${file} (Terraform variables file)\n"
+        ;;
+      .env|*.env|.env.*)
+        bad_files="${bad_files}  - ${file} (environment/secrets file)\n"
+        ;;
+      cdkey|cdkey*|*.pem|*.key|*.p12|*.pfx|id_rsa*|id_ed25519*|*credentials*.json|*service-account*.json)
+        bad_files="${bad_files}  - ${file} (credential/key file)\n"
+        ;;
+      *.uz2|*.ut2|*.u|*.utx|*.usx|*.uax|*.ukx|*.exe|*.dll)
+        bad_files="${bad_files}  - ${file} (proprietary game asset/binary)\n"
+        ;;
+    esac
+  done
+  IFS="$OLD_IFS"
+
+  if [ -n "$bad_files" ]; then
+    printf "ERROR: Commit blocked by .githooks/pre-commit (forbidden file(s) staged):\n%b" "$bad_files" >&2
+    exit 1
+  fi
+fi
+
+# 2. Scan staged added lines for common secrets, keys, CD keys, and local user paths
+added_lines="$(git diff --cached -U0 -- . ":(exclude).githooks/pre-commit" | grep -E '^\+[^+]' || true)"
+if [ -n "$added_lines" ]; then
+  found=""
+
+  if printf '%s\n' "$added_lines" | grep -qE -- '-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----'; then
+    found="${found}  - Private key header detected\n"
+  fi
+
+  if printf '%s\n' "$added_lines" | grep -vE '(pk1_your_api_key|sk1_your_secret_key)' | grep -qE '(pk1|sk1)_[A-Za-z0-9_]{16,}'; then
+    found="${found}  - Possible Porkbun API/secret key detected\n"
+  fi
+
+  if printf '%s\n' "$added_lines" | grep -qE 'AIza[0-9A-Za-z_-]{35}|"type":[[:space:]]*"service_account"'; then
+    found="${found}  - Possible Google API key or GCP service account JSON detected\n"
+  fi
+
+  if printf '%s\n' "$added_lines" | grep -qE '(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}'; then
+    found="${found}  - Possible GitHub token or AWS access key detected\n"
+  fi
+
+  if printf '%s\n' "$added_lines" | grep -qE '\b[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}-[A-Z0-9]{5}\b'; then
+    found="${found}  - Possible UT2004 CD key detected\n"
+  fi
+
+  if printf '%s\n' "$added_lines" | grep -qE '[Cc]:[/\\][Uu]sers[/\\]|/c/[Uu]sers/'; then
+    found="${found}  - Local Windows user profile path detected\n"
+  fi
+
+  if [ -n "$found" ]; then
+    printf "ERROR: Commit blocked by .githooks/pre-commit (potential secret/PII in staged diff):\n%b" "$found" >&2
+    exit 1
+  fi
+fi
+
+exit 0
